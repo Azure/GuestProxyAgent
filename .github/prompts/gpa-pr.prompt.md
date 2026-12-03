@@ -170,22 +170,33 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    branch, head owner, and head branch. If an existing PR is uniquely identified,
    inspect its URL, title, body, and update timestamp before modification.
    Preserve useful author content that is not part of the generated eight-section
-   proof package. Do not use `gh pr edit` to replace an existing body: GitHub CLI
-   has no conditional update precondition and could overwrite a concurrent
-   author edit after the final re-read. Automatically update an existing PR
-   only through an explicitly verified conditional operation that atomically
-   requires the previously inspected body/revision, or through a user-initiated
-   manual update. If no such conditional operation is available and verified,
-   leave the existing PR unchanged and return the PR URL with the copy-ready
-   title/body plus the exact manual-update recommendation.
+   proof package. Resolve the authenticated `gh` login and the PR `author.login`.
+   When they match exactly, invocation of `/gpa-pr` opts the PR author into
+   replacing the generated PR title and summary for that PR. In this owner-only
+   path, `gh pr edit` may replace the PR title/body without a conditional API
+   precondition after all checks below pass. This exception is intentionally
+   limited to the PR's authenticated author; an exact-owner mismatch requires a
+   verified conditional operation or a manual update instead.
+
+   If the active login is not the exact PR author and no conditional operation
+   is available and verified, leave the PR unchanged and return the PR URL with
+   the copy-ready title/body plus the exact manual-update recommendation. Also
+   stop when the task contains unpublished task-owned content: all assessed
+   files in this PR-publication path must match the published HEAD, while
+   unrelated dirty work remains excluded.
 
    Before any permitted mutation, revalidate the exact published head, PR
    identity, title, body, and update timestamp immediately before submission
-   and abort on any mismatch. For a conditional update, replace only the managed
-   eight-section proof package where possible and preserve useful non-generated
-   author content. Re-read the PR after the operation and verify its resulting
-   title/body. Report a precondition failure or post-mutation mismatch as a
-   concurrent/partial state, never as complete publication.
+   and abort on any mismatch. For an exact-owner direct update, explicitly
+   replace the generated title and summary with the reviewed package after those
+   immediate checks. Preserve useful non-generated author content only where its
+   ownership can be identified unambiguously; if the generated-package boundary
+   is not clear, replace the complete PR title/body only because the authenticated
+   PR author opted into the `/gpa-pr` override. For a conditional non-owner
+   update, replace only the managed eight-section proof package where possible.
+   Re-read the PR after the operation and verify its resulting title/body.
+   Report a precondition failure or post-mutation mismatch as a concurrent/partial
+   state, never as complete publication.
 
    If no matching PR exists, create one with an explicitly specified base
    repository, base branch, head owner/head branch, title, and a complete
