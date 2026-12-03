@@ -53,8 +53,10 @@ selects GPA Coding, compares the current task with `upstream/dev` by default,
 validates the change, requests final independent Guardian review, and returns
 a completed PR description in one copyable `markdown` code block. Copy the
 block's contents into the GitHub PR description; the outer fence is not part of
-the PR body. Links in the body use repository-relative paths or GitHub permalinks,
-not local filesystem paths.
+the PR body. Repository-file links in the body use absolute HTTPS GitHub blob
+permalinks pinned to the assessed HEAD, derived from a remote that demonstrably
+contains that commit. Relative and local filesystem paths are not valid PR-body
+links.
 The output also includes a separate, single-line PR title in a `text` code block.
 Copy that block's contents into GitHub's title field, not into the description.
 

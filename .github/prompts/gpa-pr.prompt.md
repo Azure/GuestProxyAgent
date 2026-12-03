@@ -98,10 +98,30 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    code fence inside the description so nested examples remain intact. Put only
    the PR description inside the block: all eight completed template sections,
    comments, tables, and checklist items, with no surrounding chat commentary,
-   tool transcripts, or unresolved placeholders. Use repository-relative links
-   or GitHub permalinks rather than local absolute paths so links work on GitHub.
-   Any setup/fetch error or clarification request is a separate response, not a
-   completed PR description.
+   tool transcripts, or unresolved placeholders.
+
+   PR-description file and symbol links must be absolute HTTPS GitHub blob
+   permalinks pinned to the assessed HEAD:
+   `https://github.com/<owner>/<repo>/blob/<HEAD>/<repository-path>`. Do not use
+   repository-relative targets such as `.ai/proof-package.md`, `../path`, or
+   `/path` in a GitHub PR description because GitHub resolves them relative to
+   the pull-request page. Local filesystem paths are also prohibited.
+
+   Choose the link repository deterministically. First use the current branch's
+   configured tracking remote, then any other configured remote that demonstrably
+   contains the exact assessed HEAD; do not assume the comparison remote contains
+   the PR-head commit. Normalize supported GitHub HTTPS and SSH/scp-style remotes
+   to `https://github.com/<owner>/<repo>` without `.git`, credentials, tokens, or
+   SSH syntax. Verify repository and exact-HEAD reachability with read-only
+   `git ls-remote` evidence before constructing links. Reject non-GitHub,
+   ambiguous, credential-bearing, or otherwise unsupported URLs rather than
+   guessing. If no remote proves that it contains HEAD, report the missing
+   permalink context as an explicit evidence gap and use no fabricated file URL;
+   request that the commit be published or that a verified source repository be
+   supplied.
+
+   Any setup/fetch/link-resolution error or clarification request is a separate
+   response, not a completed PR description.
 
    Preserve supported findings,
    uncertainty, missing evidence, and human decisions. Distinguish proposed

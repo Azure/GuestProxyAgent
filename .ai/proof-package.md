@@ -63,8 +63,18 @@ canonical home; other sections use stable IDs and concise references:
 | Material human decision and owner/status/response | Reviewer attention (`D1`, etc.) | Uncertainty references unresolved decision IDs |
 | Assumption, unverified scope, missing evidence, and stale evidence | Uncertainty (`G1`, etc.) | Reference gap IDs without repeating the full explanation |
 
-Use repository-relative links or GitHub permalinks in PR bodies. Define every
-referenced ID and keep enough local context to understand why it matters.
+PR bodies must use absolute HTTPS GitHub blob permalinks pinned to the assessed
+HEAD, in the form
+`https://github.com/<owner>/<repo>/blob/<HEAD>/<repository-path>`. A link must
+point to the repository where that exact HEAD is demonstrably reachable: prefer
+the current branch's tracking remote, then another verified configured remote;
+the comparison base's remote is not automatically the PR-head repository.
+Normalize supported GitHub HTTPS and SSH/scp-style remotes, and reject
+non-GitHub, ambiguous, credential-bearing, or unsupported URLs. Do not use
+repository-relative paths in PR descriptions because GitHub resolves them from
+the pull-request page. If exact-HEAD reachability cannot be verified, record the
+missing publication/source context as an explicit gap and do not fabricate a URL.
+Define every referenced ID and keep enough local context to understand why it matters.
 Consolidation must not hide failed checks, unresolved findings, uncertainty,
 material decisions, or additional required inspection scope. Group inapplicable
 operational rows only with a specific shared reason accounting for all twelve IDs.
