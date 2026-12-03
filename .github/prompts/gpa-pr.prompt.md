@@ -142,7 +142,7 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
 
    Resolve or create the PR after final evidence preparation and before emitting
    the final description. Invocation of `/gpa-pr` authorizes exact,
-   noninteractive GitHub PR creation or update for the verified current
+   non-interactive GitHub PR creation or update for the verified current
    branch, but does not authorize commits, pushes, branch changes, comments,
    reviews, or review-thread resolution. Never run `gh auth login` automatically.
 
@@ -157,7 +157,7 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    ```
 
    Do not ask the user to paste a token or device code into chat, and do not
-   treat unauthentication as review or validation failure.
+   treat missing authentication as a review or validation failure.
 
    When authenticated, normalize the comparison/base repository and the
    published head repository explicitly. Require the branch's tracking remote

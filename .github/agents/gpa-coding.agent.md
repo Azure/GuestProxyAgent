@@ -37,6 +37,13 @@ the [independent agent workflow](../../.ai/agent-workflow.md).
    [testing requirements](../../.ai/testing-requirements.md). Full build/VM
    commands can install tools, modify services, or create cloud resources;
    obtain required authorization before such side effects.
+   For changes to documentation, prompts, agent definitions, source comments,
+   diagnostics, or other checked text, run the repository spelling check with
+   `cspell.json` against the complete task-owned changed files. If the `cspell`
+   CLI is unavailable, use `npx --yes cspell` with the same config and explicit
+   file list; do not mutate a dependency manifest just to run the check. Resolve
+   genuine spelling errors and preserve the failed/passed result and command in
+   the validation evidence. Do not silently skip a configured spelling check.
 5. Follow [continuous review](../../.ai/continuous-review.md): request required
    increment reviews, implement appropriate independently designed adversarial
    tests, and record actual results. Do not confuse a proposal with execution.

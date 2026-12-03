@@ -87,7 +87,7 @@ conversation.
 
 The command does not authorize implementation changes, commits, pushes, GitHub
 comments/reviews, review-thread resolution, approval, or merge. Invoking
-`/gpa-pr` does authorize the prompt's constrained, noninteractive creation or
+`/gpa-pr` does authorize the prompt's constrained, non-interactive creation or
 update of the single verified PR when `gh` is authenticated and all identity,
 published-head, uniqueness, and content-preservation gates pass. It stops without
 publishing when those conditions are unmet. It does not overwrite the reusable

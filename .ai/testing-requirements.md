@@ -46,10 +46,25 @@ validation. Prerequisites and target behavior must be checked before execution.
 | [Reusable builds](../.github/workflows/reusable-build.yml) | Windows/Linux x64/ARM64 builds; configured 70% coverage checks for selected crates on x64, with exclusions |
 | [CodeQL](../.github/workflows/codeql.yml) | Configured C/C++ and C# analysis, not a Rust-workspace assurance claim |
 | [Bloat workflow](../.github/workflows/bloat.yml) | Per-target/binary ceilings and crate-share overrides; use current workflow values, not copied budgets |
+| [Spelling workflow](../.github/workflows/spelling.yml) | Strict incremental `cspell.json` check for files changed by a pull request |
 
 Coverage thresholds are not coverage deltas or proof of acceptance criteria.
 Dependency audit is not license validation. A configured job is not evidence that
 it ran successfully for this commit or is required by branch protection.
+
+For changes to documentation, prompts, agent definitions, comments, diagnostics,
+or other checked text, run the spelling equivalent locally before final review:
+
+```powershell
+npx --yes cspell --config cspell.json <task-owned changed files>
+```
+
+Prefer an already installed `cspell` CLI with the same arguments when available.
+Pass an explicit changed-file list so the local check matches the pull-request
+workflow's incremental behavior. A temporary `npx` tool download does not justify
+dependency-manifest changes. Fix genuine errors in the source, update
+`cspell.json` only for legitimate repository terminology, and never report a
+skipped spelling check as Passed.
 
 ## VM, integration, and security-sensitive validation
 
