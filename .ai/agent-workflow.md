@@ -53,10 +53,14 @@ selects GPA Coding, compares the current task with `upstream/dev` by default,
 validates the change, requests final independent Guardian review, and returns
 a completed PR description in one copyable `markdown` code block. Copy the
 block's contents into the GitHub PR description; the outer fence is not part of
-the PR body. Repository-file links in the body use absolute HTTPS GitHub blob
-permalinks pinned to the assessed HEAD, derived from a remote that demonstrably
-contains that commit. Relative and local filesystem paths are not valid PR-body
-links.
+the PR body. Links to committed, unchanged repository content use absolute HTTPS
+GitHub blob permalinks pinned to the assessed HEAD and a remote that demonstrably
+contains that commit. `ls-remote` matching tips prove publication directly;
+otherwise check ancestry using already available local objects, treating missing
+objects as inconclusive without fetching more refs. Staged, unstaged, mixed, or
+new content uses non-link repository paths/symbols plus snapshot hashes; never
+present a HEAD blob as the unpublished content. Local filesystem links remain
+prohibited.
 The output also includes a separate, single-line PR title in a `text` code block.
 Copy that block's contents into GitHub's title field, not into the description.
 

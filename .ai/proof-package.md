@@ -63,8 +63,8 @@ canonical home; other sections use stable IDs and concise references:
 | Material human decision and owner/status/response | Reviewer attention (`D1`, etc.) | Uncertainty references unresolved decision IDs |
 | Assumption, unverified scope, missing evidence, and stale evidence | Uncertainty (`G1`, etc.) | Reference gap IDs without repeating the full explanation |
 
-PR bodies must use absolute HTTPS GitHub blob permalinks pinned to the assessed
-HEAD, in the form
+PR bodies must use absolute HTTPS GitHub blob permalinks for verified committed
+content, pinned to the assessed HEAD, in the form
 `https://github.com/<owner>/<repo>/blob/<HEAD>/<repository-path>`. A link must
 point to the repository where that exact HEAD is demonstrably reachable: prefer
 the current branch's tracking remote, then another verified configured remote;
@@ -72,8 +72,19 @@ the comparison base's remote is not automatically the PR-head repository.
 Normalize supported GitHub HTTPS and SSH/scp-style remotes, and reject
 non-GitHub, ambiguous, credential-bearing, or unsupported URLs. Do not use
 repository-relative paths in PR descriptions because GitHub resolves them from
-the pull-request page. If exact-HEAD reachability cannot be verified, record the
-missing publication/source context as an explicit gap and do not fabricate a URL.
+the pull-request page. An advertised remote tip equal to HEAD proves publication.
+Otherwise, prove that HEAD is an ancestor of an advertised tip using available
+local objects; if the tip object is unavailable, the result is inconclusive.
+Do not fetch additional refs or objects for this check or claim that absence from
+the advertised tips proves that HEAD was not published.
+
+Use a HEAD permalink only when the referenced content is present unchanged in
+that commit. Identify staged, unstaged, mixed, or new content with a non-link
+repository path, an available symbol, and a snapshot hash. A permalink to a
+committed baseline must be labeled as baseline evidence. If commit publication
+cannot be verified, record the missing publication/source context as an explicit
+gap and do not fabricate a URL or request republication based only on absent
+advertised tips.
 Define every referenced ID and keep enough local context to understand why it matters.
 Consolidation must not hide failed checks, unresolved findings, uncertainty,
 material decisions, or additional required inspection scope. Group inapplicable

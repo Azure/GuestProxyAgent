@@ -101,7 +101,8 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    tool transcripts, or unresolved placeholders.
 
    PR-description file and symbol links must be absolute HTTPS GitHub blob
-   permalinks pinned to the assessed HEAD:
+   permalinks pinned to the assessed HEAD when they refer to content present
+   unchanged in that verified commit:
    `https://github.com/<owner>/<repo>/blob/<HEAD>/<repository-path>`. Do not use
    repository-relative targets such as `.ai/proof-package.md`, `../path`, or
    `/path` in a GitHub PR description because GitHub resolves them relative to
@@ -112,13 +113,24 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    contains the exact assessed HEAD; do not assume the comparison remote contains
    the PR-head commit. Normalize supported GitHub HTTPS and SSH/scp-style remotes
    to `https://github.com/<owner>/<repo>` without `.git`, credentials, tokens, or
-   SSH syntax. Verify repository and exact-HEAD reachability with read-only
-   `git ls-remote` evidence before constructing links. Reject non-GitHub,
-   ambiguous, credential-bearing, or otherwise unsupported URLs rather than
-   guessing. If no remote proves that it contains HEAD, report the missing
-   permalink context as an explicit evidence gap and use no fabricated file URL;
-   request that the commit be published or that a verified source repository be
-   supplied.
+   SSH syntax. Use read-only `git ls-remote` output to inspect advertised tips.
+   An advertised tip equal to HEAD directly proves publication; otherwise, when
+   an advertised tip object is already available locally, use ancestry checking
+   to prove that HEAD is an ancestor of that tip. Do not fetch additional refs or
+   objects for this check; missing local objects make the ancestry result
+   inconclusive, not proof that HEAD is unpublished. Reject non-GitHub, ambiguous,
+   credential-bearing, or otherwise unsupported URLs rather than guessing. If no
+   candidate proves that it contains HEAD, do not invent a URL or demand
+   republication: record the inconclusive publication evidence as a gap and
+   request a verified source repository or publication context when needed.
+
+   Classify every referenced task path before linking. A committed, unchanged
+   blob may use the verified HEAD permalink. For staged, unstaged, mixed, or new
+   content that is absent from or different at HEAD, identify the unpublished
+   version with a repository-relative path, symbol when available, and snapshot
+   hash instead; never link that path as though the HEAD blob represented the
+   unpublished content. A committed baseline may still be linked when clearly
+   labeled as baseline evidence.
 
    Any setup/fetch/link-resolution error or clarification request is a separate
    response, not a completed PR description.
