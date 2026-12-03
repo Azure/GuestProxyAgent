@@ -4,6 +4,8 @@ Generate a concise, change-specific, action-oriented PR title for GitHub's title
 field. Return it separately from this description; do not add a title section.
 Replace <...> placeholders. Never invent passing results or omit known failures.
 Keep sensitive data and raw production logs out of the PR.
+Keep facts in their canonical sections; use stable IDs and section references
+instead of repeating details. See .ai/proof-package.md#consolidation-rules.
 -->
 
 ## Intent
@@ -23,6 +25,18 @@ Keep sensitive data and raw production logs out of the PR.
 - Affected components/files: <paths or permalinks>
 - Assessed snapshot: <HEAD/base commits and comparison base>
 - Working-tree delta: <if uncommitted, include task-owned paths and content identity>
+
+<!-- Include only external contracts relevant to this change. Explain the guarantee
+and why the local caller relies on it, not just a URL. References do not authorize
+external retrieval. Mark unavailable sources/versions and unverified references.
+Explain relevant non-obvious code comments; missing necessary comments are gaps,
+not permission for PR preparation to edit code. Use a reasoned Not applicable row
+when no external contract is involved.
+-->
+
+| External contract ID / API or dependency / version / local caller | Relied-on guarantee and rationale / code comment | Authoritative source and verification status | Reviewer lookup required? Where and why? |
+|---|---|---|---|
+| <EXT1; external API, SDK, OS call, service, or protocol; file/symbol> | <required behavior, why it matters, comment link or gap> | <versioned source/section, inspected or unverified, or missing evidence> | <yes/no with reason; exact section/symbol and question to resolve> |
 
 ## Behavior change
 
@@ -60,9 +74,9 @@ may be grouped with a specific shared reason; account for all twelve IDs.
 
 ## Invariants
 
-| Contract that must remain unchanged | Implementation / test evidence | Remaining gap |
+| Contract ID / contract that must remain unchanged | Implementation / test evidence | Remaining gap |
 |---|---|---|
-| <authorization, compatibility, lifecycle, ABI, or other relevant contract> | <source/test/result link> | <gap or none identified within stated scope> |
+| <INV1; authorization, compatibility, lifecycle, ABI, or other relevant contract> | <source link and Validation scenario/check IDs> | <Uncertainty gap ID or none identified within stated scope> |
 
 ## Validation
 
@@ -70,17 +84,22 @@ may be grouped with a specific shared reason; account for all twelve IDs.
 Allowed states: Passed / Failed / Pending / Not run / Unavailable / Not applicable.
 For each claim, give provenance (author-run, supplied CI, or source inspection).
 Source inspection is not test execution. Explain every Not applicable entry.
+Give scenario-level evidence for relevant success, failure, and boundary cases;
+do not invent coverage. Name new/updated/existing tests and distinguish unit,
+integration, and VM scope. Describe setup, input/event/fault, expected assertions,
+and what regression they catch. State what mocks replace and cannot establish.
+Keep exact execution records in the check table; reference check IDs elsewhere.
 -->
 
-| Criterion | Implementation | Test/check and meaningful assertion | Evidence / result | Gap |
+| Scenario ID / criterion or contract | Implementation / named test and scope | Setup and trigger | Expected assertions / regression caught | Check reference / coverage limits or gap |
 |---|---|---|---|---|
-| AC1 | <file/symbol> | <what would detect incorrect behavior> | <result and link, or Not run> | <remaining gap> |
+| <S1 / AC1, INV1, or OP ID> | <source; test file/name; new/updated/existing; unit/integration/VM> | <starting state, input/event/fault and relevant boundary> | <observable outcome and wrong behavior detected> | <CHK1 or Not run; mock/platform limits; gap ID> |
 
-| Check / exact command | State | Target / environment | Assessed commit or content identity / time | Provenance / evidence / limits |
+| Check ID / exact command | State | Target / environment | Assessed commit or content identity / time | Provenance / evidence / limits |
 |---|---|---|---|---|
-| <relevant check> | Not run | <OS/architecture/configuration> | <snapshot and UTC time, or unavailable> | <result link or reason not run> |
+| <CHK1; relevant check> | Not run | <OS/architecture/configuration> | <snapshot and UTC time, or unavailable> | <result link or reason not run> |
 
-- Required checks not yet available: <list failures, pending checks, skipped platforms, and unavailable results explicitly>
+- Required checks not yet available: <reference check/gap IDs for failures, pending checks, skipped platforms, and unavailable results; do not repeat execution records>
 - Dependencies/features: <changes, vulnerability/license evidence, or no changes with inspected scope>
 - Independent review: <Not performed / Complete / Limited / Unavailable / Stale>
 - Guardian snapshot and report: <identity and report link, or reason unavailable>
@@ -92,7 +111,7 @@ Source inspection is not test execution. Explain every Not applicable entry.
 
 | Adversarial case / contract | Trigger and expected assertion | Test / actual result / gap |
 |---|---|---|
-| <scenario ID> | <feasible event ordering and observable outcome> | <test/result reference, proposed, or reason not applicable> |
+| <scenario ID> | <Validation scenario ID, or proposed trigger/assertion if not mapped> | <scenario/check/gap references, proposed, or reason not applicable> |
 
 - Pilot measurement: <record effort/dispositions in authorized local records if enrolled; never guess reviewer minutes or expose sensitive records here>
 
@@ -120,8 +139,8 @@ deferral requires linked follow-up and does not waive mandatory gates.
 ## Uncertainty
 
 - Assumptions: <explicit assumptions and supporting evidence>
-- Unverified behavior/platforms: <what remains untested or unknown>
-- Human decisions / owner: <required decision and responsible role, not an invented approval>
+- Unverified behavior/platforms: <gap IDs, untested scope, impact, and needed evidence; other sections reference these IDs>
+- Human decisions / owner: <reference open decision IDs in Reviewer attention; do not repeat decision records or invent approval>
 - Evidence freshness: <results invalidated by later changes, or how the snapshot was rechecked>
 
 <!-- Use a reasoned Not applicable where appropriate; empty sections and placeholders are incomplete evidence. -->

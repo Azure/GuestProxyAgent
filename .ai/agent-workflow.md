@@ -53,8 +53,14 @@ selects GPA Coding, compares the current task with `upstream/dev` by default,
 validates the change, requests final independent Guardian review, and returns
 a completed PR description in one copyable `markdown` code block. Copy the
 block's contents into the GitHub PR description; the outer fence is not part of
-the PR body. Links in the body use repository-relative paths or GitHub permalinks,
-not local filesystem paths.
+the PR body. Links to committed, unchanged repository content use absolute HTTPS
+GitHub blob permalinks pinned to the assessed HEAD and a remote that demonstrably
+contains that commit. `ls-remote` matching tips prove publication directly;
+otherwise check ancestry using already available local objects, treating missing
+objects as inconclusive without fetching more refs. Staged, unstaged, mixed, or
+new content uses non-link repository paths/symbols plus snapshot hashes; never
+present a HEAD blob as the unpublished content. Local filesystem links remain
+prohibited.
 The output also includes a separate, single-line PR title in a `text` code block.
 Copy that block's contents into GitHub's title field, not into the description.
 
@@ -79,10 +85,14 @@ For example, compare with `upstream/main` instead of the default base:
 Supply approved intent and acceptance criteria when they are not already in the
 conversation.
 
-The command does not authorize implementation changes, commits, pushes, or PR
-publication. It reports defects for a separately authorized implementation task.
-It does not overwrite the reusable PR template. If the command is not visible,
-start a new chat or use **Chat: Run Prompt** from the Command Palette.
+The command does not authorize implementation changes, commits, pushes, GitHub
+comments/reviews, review-thread resolution, approval, or merge. Invoking
+`/gpa-pr` does authorize the prompt's constrained, non-interactive creation or
+update of the single verified PR when `gh` is authenticated and all identity,
+published-head, uniqueness, and content-preservation gates pass. It stops without
+publishing when those conditions are unmet. It does not overwrite the reusable
+PR template. If the command is not visible, start a new chat or use
+**Chat: Run Prompt** from the Command Palette.
 Prompt and agent instructions guide behavior; they are not enforcement gates.
 
 ### Reusable local code review
