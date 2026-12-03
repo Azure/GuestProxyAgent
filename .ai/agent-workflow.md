@@ -85,10 +85,14 @@ For example, compare with `upstream/main` instead of the default base:
 Supply approved intent and acceptance criteria when they are not already in the
 conversation.
 
-The command does not authorize implementation changes, commits, pushes, or PR
-publication. It reports defects for a separately authorized implementation task.
-It does not overwrite the reusable PR template. If the command is not visible,
-start a new chat or use **Chat: Run Prompt** from the Command Palette.
+The command does not authorize implementation changes, commits, pushes, GitHub
+comments/reviews, review-thread resolution, approval, or merge. Invoking
+`/gpa-pr` does authorize the prompt's constrained, noninteractive creation or
+update of the single verified PR when `gh` is authenticated and all identity,
+published-head, uniqueness, and content-preservation gates pass. It stops without
+publishing when those conditions are unmet. It does not overwrite the reusable
+PR template. If the command is not visible, start a new chat or use
+**Chat: Run Prompt** from the Command Palette.
 Prompt and agent instructions guide behavior; they are not enforcement gates.
 
 ### Reusable local code review

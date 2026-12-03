@@ -1,6 +1,6 @@
 ---
 name: gpa-pr
-description: "Prepare an evidence-backed GuestProxyAgent PR proof package without committing, pushing, or publishing."
+description: "Prepare, review, and, when authorized and authenticated, create or update an evidence-backed GuestProxyAgent PR."
 argument-hint: "Optional comparison base (default: upstream/dev) and approved task context"
 agent: GPA Coding
 ---
@@ -100,9 +100,17 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    comments, tables, and checklist items, with no surrounding chat commentary,
    tool transcripts, or unresolved placeholders.
 
-   PR-description file and symbol links must be absolute HTTPS GitHub blob
-   permalinks pinned to the assessed HEAD when they refer to content present
-   unchanged in that verified commit:
+   Existing-PR file links must use GitHub's changes-page diff anchor:
+   `https://github.com/<base-owner>/<base-repo>/pull/<number>/changes#diff-<path-sha256>`.
+   Compute `<path-sha256>` as the lowercase hexadecimal SHA-256 of the exact
+   repository path encoded as UTF-8, with forward slashes and no leading `./`.
+   Use this form only for committed files represented by the PR's published
+   head. A symbol link may append a line anchor only after the diff anchor when
+   the generated target is known to GitHub.
+
+   Before an existing PR is identified, and after a failed or unavailable
+   publication step, committed files may use absolute HTTPS GitHub blob
+   permalinks pinned to the assessed HEAD:
    `https://github.com/<owner>/<repo>/blob/<HEAD>/<repository-path>`. Do not use
    repository-relative targets such as `.ai/proof-package.md`, `../path`, or
    `/path` in a GitHub PR description because GitHub resolves them relative to
@@ -132,8 +140,76 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    unpublished content. A committed baseline may still be linked when clearly
    labeled as baseline evidence.
 
-   Any setup/fetch/link-resolution error or clarification request is a separate
-   response, not a completed PR description.
+   Resolve or create the PR after final evidence preparation and before emitting
+   the final description. Invocation of `/gpa-pr` authorizes exact,
+   noninteractive GitHub PR creation or update for the verified current
+   branch, but does not authorize commits, pushes, branch changes, comments,
+   reviews, or review-thread resolution. Never run `gh auth login` automatically.
+
+   Check `gh` availability and run
+   `gh auth status --hostname github.com` when available. If `gh` is unavailable
+   or unauthenticated, do not attempt publication. Return the
+   final title/body blocks and these exact recovery commands:
+
+   ```powershell
+   gh auth login --hostname github.com --git-protocol https --web
+   gh auth status --hostname github.com
+   ```
+
+   Do not ask the user to paste a token or device code into chat, and do not
+   treat unauthentication as review or validation failure.
+
+   When authenticated, normalize the comparison/base repository and the
+   published head repository explicitly. Require the branch's tracking remote
+   branch to be a supported GitHub remote whose advertised tip exactly equals
+   the assessed committed HEAD; if it does not, stop publication and return the
+   title/body plus an explicit unpublished-head gap. Do not push or prompt to
+   choose a repository. Disable interactive prompting for every `gh` mutation.
+
+   Find exactly one open PR matching the normalized base repository, base
+   branch, head owner, and head branch. If an existing PR is uniquely identified,
+   inspect its URL, title, body, and update timestamp before modification.
+   Preserve useful author content that is not part of the generated eight-section
+   proof package. Do not use `gh pr edit` to replace an existing body: GitHub CLI
+   has no conditional update precondition and could overwrite a concurrent
+   author edit after the final re-read. Automatically update an existing PR
+   only through an explicitly verified conditional operation that atomically
+   requires the previously inspected body/revision, or through a user-initiated
+   manual update. If no such conditional operation is available and verified,
+   leave the existing PR unchanged and return the PR URL with the copy-ready
+   title/body plus the exact manual-update recommendation.
+
+   Before any permitted mutation, revalidate the exact published head, PR
+   identity, title, body, and update timestamp immediately before submission
+   and abort on any mismatch. For a conditional update, replace only the managed
+   eight-section proof package where possible and preserve useful non-generated
+   author content. Re-read the PR after the operation and verify its resulting
+   title/body. Report a precondition failure or post-mutation mismatch as a
+   concurrent/partial state, never as complete publication.
+
+   If no matching PR exists, create one with an explicitly specified base
+   repository, base branch, head owner/head branch, title, and a complete
+   verified body using pinned blob permalinks. Store that body in a temporary
+   file outside the repository. Do not run interactive `gh pr create`. Since
+   creation has no existing body to overwrite, it may proceed after all exact
+   identity, published-head, and unique-open-PR gates pass.
+
+   After creation, upgrading committed-file links to that PR's
+   `/changes#diff-...` anchors is optional enhancement, not a prerequisite for a
+   complete PR. Perform that upgrade only through an explicitly verified
+   conditional operation with the safeguards above. Otherwise retain the complete
+   blob-link body and report that PR-diff anchor generation was skipped rather
+   than issuing an unsafe post-create body overwrite. Re-read and verify the
+   created PR in either case.
+
+   Store temporary title/body files only in an explicitly scoped temporary or
+   session directory and remove them after the operation. Report the authenticated
+   repository/PR identity, resulting URL, and exact success or failure state.
+
+   Any setup, fetch, authentication, identity, concurrency, link-resolution, or
+   publication error or clarification request is a separate response from a
+   successfully updated PR. Still return the copy-ready title/body blocks unless
+   the evidence package itself cannot be completed.
 
    Preserve supported findings,
    uncertainty, missing evidence, and human decisions. Distinguish proposed
@@ -141,5 +217,7 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    this preparation request does not authorize implementation changes.
 
 Do not modify implementation files, make unrelated changes, commit, push,
-create or edit a GitHub PR, or publish reviews. Do not write a separate package
-file unless the user asks.
+authenticate interactively, publish reviews/comments, resolve review threads,
+approve, or merge. Creating or updating the single verified PR above is the only
+authorized GitHub publication side effect. Do not write a separate package file
+unless the user asks.
