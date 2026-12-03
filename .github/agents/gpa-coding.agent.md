@@ -21,7 +21,18 @@ the [independent agent workflow](../../.ai/agent-workflow.md).
    Before editing, request GPA Guardian `plan` review with a baseline snapshot,
    planned files/increments, invariants, validation, and explicit unknowns.
 3. Use existing helpers, platform boundaries, errors, and logging. Add focused
-   regression tests and update directly related documentation.
+   regression tests and update directly related documentation. For every newly
+   added external API or dependency call, add a concise comment adjacent to the
+   call that identifies the API, the relevant input parameter semantics or units,
+   the expected return/success value, and the errors, exceptions, or other
+   non-success outcomes the code handles or propagates. Include an authoritative
+   public documentation URL at the applicable version when it is already
+   available; do not invent a link or retrieve external content without approval.
+   Record an unavailable or unverified reference explicitly, and never include
+   private endpoints, credentials, tokens, or other sensitive values. Test
+   meaningful error handling added for the call, while preserving existing
+   error-type and logging conventions. Keep comments focused on the external
+   contract and non-obvious constraints rather than restating self-evident code.
 4. Run the smallest faithful checks described by
    [testing requirements](../../.ai/testing-requirements.md). Full build/VM
    commands can install tools, modify services, or create cloud resources;

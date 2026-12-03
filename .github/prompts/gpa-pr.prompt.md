@@ -48,11 +48,38 @@ Use [GPA Coding](../agents/gpa-coding.agent.md) and follow the
    its headings, comments, tables, checklist items, and order. Do not edit the
    reusable template. Replace placeholders with verified facts, explicit gaps,
    or justified Not applicable entries.
+
+   Make the description understandable without requiring the reviewer to infer
+   contracts from unfamiliar external code. In Implementation, explain each
+   relevant out-of-repository API, SDK, OS call, service, or protocol dependency:
+   local caller, version, relied-on guarantee, and why it matters to this change.
+   Link authoritative documentation or external source at the relevant version
+   and section when available. Distinguish inspected evidence from an unverified
+   reference; if unavailable, record the missing source/version explicitly.
+   State whether reviewer lookup is required, the precise section/symbol to
+   inspect, and the question it resolves. Explain non-obvious code comments that
+   preserve these contracts; missing necessary comments are gaps/proposed fixes,
+   not authorization to edit code. Default to local or supplied evidence; links
+   do not authorize external retrieval or expand the approved source scope.
+
+   Keep each fact in its canonical section using the
+   [consolidation rules](../../.ai/proof-package.md#consolidation-rules).
+   Cross-reference stable IDs instead of repeating behavior descriptions,
+   commands/results, test scenarios, risks, or decision records. Preserve all
+   material failures and gaps; concision must not remove evidence.
 4. Run appropriate existing validation according to the
    [testing requirements](../../.ai/testing-requirements.md). Record exact
    commands, targets, results, provenance, and the assessed snapshot. Obtain
    authorization before checks that modify services, install tools, or create
    cloud resources. Do not present missing, failed, or stale checks as passed.
+   In Validation, map each acceptance criterion to named tests and describe
+   scenario setup, input/event or fault, meaningful expected assertions, and the
+   regression each would catch. Include relevant success, failure, and boundary
+   cases actually covered; label missing cases as gaps, not existing tests.
+   Distinguish new/updated from existing tests, unit from integration/VM checks,
+   and mocked behavior from real dependency execution. Reuse check IDs for exact
+   commands/results and disclose platform and mock limitations; test source or
+   a green aggregate job alone is not scenario execution evidence.
 5. Request final GPA Guardian review of the cumulative task with the pinned
    intake and draft proof package. Reuse earlier review evidence only if its
    scope and snapshot still apply. Follow the
