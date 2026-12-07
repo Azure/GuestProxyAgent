@@ -41,9 +41,10 @@ pub mod proxy_summary;
 #[cfg(windows)]
 mod windows;
 
-use crate::common::result::Result;
 use crate::redirector::AuditEntry;
 use crate::shared_state::proxy_server_wrapper::ProxyServerSharedState;
+use crate::{common::result::Result, proxy::proxy_connection::ConnectionLogger};
+use proxy_agent_shared::logger::LoggerLevel;
 use serde_derive::{Deserialize, Serialize};
 use std::{ffi::OsString, net::IpAddr, path::PathBuf};
 
@@ -184,15 +185,70 @@ impl Claims {
         }
     }
 
+    /// Constructs a `Claims` object from an `AuditEntry`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The audit entry containing process and user information.
+    /// * `client_ip` - The IP address of the client.
+    /// * `client_port` - The port of the client.
+    /// * `logger` - Optional connection logger for logging warnings.
+    /// * `proxy_server_shared_state` - Shared state of the proxy server.
+    ///
+    /// # Returns
+    ///
+    /// A `Claims` object populated with information from the audit entry and process/user lookup.
+    /// # Errors
+    ///
+    /// This function does not return a `Result`, but it may log warnings if it fails to retrieve process or user information.
+    /// So, this function is designed to handle errors gracefully by logging warnings with partial claims rather than errors propagating.
+    ///     It is behavior change to support audit mode where missing process or user information is handled gracefully.
+    ///     Even in enforce mode, missing process or user information will defer the authorization check if such information is required or not.
     pub async fn from_audit_entry(
         entry: &AuditEntry,
         client_ip: IpAddr,
         client_port: u16,
+        mut logger: Option<&mut ConnectionLogger>,
         proxy_server_shared_state: ProxyServerSharedState,
-    ) -> Result<Self> {
-        let p = Process::from_pid(entry.process_id)?;
-        let u = get_user(entry.logon_id, proxy_server_shared_state).await?;
-        Ok(Claims {
+    ) -> Self {
+        let p = match Process::from_pid(entry.process_id) {
+            Ok(process) => process,
+            Err(e) => {
+                if let Some(logger) = logger.as_mut() {
+                    logger.write(
+                        LoggerLevel::Warn,
+                        format!("Failed to get process from PID {}: {}", entry.process_id, e),
+                    );
+                } else {
+                    crate::common::logger::write_warning(format!(
+                        "Failed to get process from PID {}: {}",
+                        entry.process_id, e
+                    ));
+                }
+
+                // Return an Invalid process Info for the given audit entry
+                Process::invalid_process(entry)
+            }
+        };
+        let u = match get_user(entry.logon_id, proxy_server_shared_state).await {
+            Ok(user) => user,
+            Err(e) => {
+                if let Some(logger) = logger.as_mut() {
+                    logger.write(
+                        LoggerLevel::Warn,
+                        format!("Failed to get user for logon ID {}: {}", entry.logon_id, e),
+                    );
+                } else {
+                    crate::common::logger::write_warning(format!(
+                        "Failed to get user for logon ID {}: {}",
+                        entry.logon_id, e
+                    ));
+                }
+                // Return an Invalid user Info for the given audit entry
+                User::invalid_user(entry)
+            }
+        };
+        Claims {
             userId: entry.logon_id,
             userName: u.user_name.clone(),
             userGroups: u.user_groups.clone(),
@@ -206,7 +262,7 @@ impl Claims {
             runAsElevated: entry.is_admin == 1,
             clientIp: client_ip.to_string(),
             clientPort: client_port,
-        })
+        }
     }
 }
 
@@ -220,39 +276,32 @@ impl Process {
             };
 
             let options = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+
+            // handler is successfully obtained at this point, or return error via get_process_handler
             let handler = proxy_agent_shared::windows::get_process_handler(pid, options)?;
-            if handler != 0 {
-                // Get process info directly - if either fails, the process may have exited
-                process_full_path = match windows::get_process_full_name(handler) {
-                    Ok(path) => path,
-                    Err(e) => {
-                        // close the handle before returning the error
-                        _ = proxy_agent_shared::windows::close_handler(handler);
-                        return Err(e);
-                    }
-                };
-                cmd = match windows::get_process_cmd(handler) {
-                    Ok(cmd_line) => cmd_line,
-                    Err(e) => {
-                        // close the handle before returning the error
-                        _ = proxy_agent_shared::windows::close_handler(handler);
-                        return Err(e);
-                    }
-                };
 
-                // close the handle in normal case after successfully getting process info
-                if let Err(_e) = proxy_agent_shared::windows::close_handler(handler) {
-                    #[cfg(test)]
-                    println!("Failed to close process handler: {_e}");
+            // Get process info directly - if either fails, the process may have exited
+            process_full_path = match windows::get_process_full_name(handler) {
+                Ok(path) => path,
+                Err(e) => {
+                    // close the handle before returning the error
+                    _ = proxy_agent_shared::windows::close_handler(handler);
+                    return Err(e);
                 }
-            } else {
-                use crate::common::error::Error;
-                use crate::common::error::WindowsApiErrorType;
+            };
+            cmd = match windows::get_process_cmd(handler) {
+                Ok(cmd_line) => cmd_line,
+                Err(e) => {
+                    // close the handle before returning the error
+                    _ = proxy_agent_shared::windows::close_handler(handler);
+                    return Err(e);
+                }
+            };
 
-                return Err(Error::WindowsApi(WindowsApiErrorType::GetProcessHandler(
-                    pid,
-                    std::io::Error::last_os_error(),
-                )));
+            // close the handle in normal case after successfully getting process info
+            if let Err(_e) = proxy_agent_shared::windows::close_handler(handler) {
+                #[cfg(test)]
+                println!("Failed to close process handler: {_e}");
             }
         }
         #[cfg(not(windows))]
@@ -278,6 +327,19 @@ impl Process {
             exe_full_name: process_full_path,
             pid,
         })
+    }
+
+    /// Returns an invalid process structure for the given audit entry.
+    /// Returns a process structure with empty fields for the given audit entry.
+    /// This is used when the process information cannot be retrieved successfully.
+    /// Check the event logs or audit logs to understand why the process information could not be retrieved.
+    pub fn invalid_process(entry: &AuditEntry) -> Process {
+        Process {
+            pid: entry.process_id,
+            name: OsString::from(EMPTY),
+            exe_full_name: PathBuf::from(EMPTY),
+            command_line: EMPTY.to_string(),
+        }
     }
 }
 
@@ -317,6 +379,18 @@ impl User {
             user_name,
             user_groups,
         })
+    }
+
+    /// Returns an invalid user structure for the given audit entry.
+    /// Returns a user structure with empty fields for the given audit entry.
+    /// This is used when the user information cannot be retrieved successfully.
+    /// Check the event logs or audit logs to understand why the user information could not be retrieved.
+    pub fn invalid_user(entry: &AuditEntry) -> User {
+        User {
+            logon_id: entry.logon_id,
+            user_name: UNDEFINED.to_string(),
+            user_groups: Vec::new(),
+        }
     }
 }
 
@@ -388,11 +462,11 @@ mod tests {
         let claims = Claims::from_audit_entry(
             &entry,
             IpAddr::from([127, 0, 0, 1]),
-            0, // doesn't matter for this test
+            0,    // doesn't matter for this test
+            None, // No logger for this test
             proxy_server_shared_state.clone(),
         )
-        .await
-        .unwrap();
+        .await;
         println!("{}", serde_json::to_string(&claims).unwrap());
 
         assert!(claims.runAsElevated, "runAsElevated must be true");

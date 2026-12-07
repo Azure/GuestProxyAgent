@@ -669,16 +669,19 @@ pub fn set_resource_limits(process_id: u32, cpu_percent: u16, ram_in_mb: usize) 
 /// when it is no longer needed to avoid resource leaks.
 pub fn get_process_handler(pid: u32, options: PROCESS_ACCESS_RIGHTS) -> Result<HANDLE> {
     if pid == 0 {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "Process ID cannot be 0",
-        )));
+        return Err(Error::GetProcessHandler(
+            0,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Process ID cannot be 0",
+            ),
+        ));
     }
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
     let handler = unsafe { OpenProcess(options, FALSE, pid) };
     if handler == 0 {
-        return Err(Error::WindowsApi(
-            "OpenProcess".to_string(),
+        return Err(Error::GetProcessHandler(
+            pid,
             std::io::Error::last_os_error(),
         ));
     }
