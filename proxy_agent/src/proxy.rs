@@ -402,6 +402,296 @@ mod tests {
     };
     use std::net::IpAddr;
 
+    // D1 characterization only: these tests record the current authorization
+    // behavior, not approval of treating unavailable identities as ordinary strings.
+    mod partial_claims {
+        use super::*;
+        use crate::common::constants;
+        use crate::key_keeper::key::AuthorizationItem;
+        use crate::proxy::{
+            authorization_rules::ComputedAuthorizationItem,
+            proxy_authorizer::{self, AuthorizeResult},
+            proxy_connection::ConnectionLogger,
+            Process, User,
+        };
+        use serde_json::{json, Value};
+        use std::{ffi::OsString, path::PathBuf};
+
+        const DESTINATIONS: [(&str, u16); 3] = [
+            (constants::IMDS_IP, constants::IMDS_PORT),
+            (constants::WIRE_SERVER_IP, constants::WIRE_SERVER_PORT),
+            (constants::GA_PLUGIN_IP, constants::GA_PLUGIN_PORT),
+        ];
+
+        fn unavailable_entry() -> AuditEntry {
+            let mut entry = AuditEntry::empty();
+            entry.process_id = 0;
+            entry.logon_id = u64::MAX;
+            entry.executable_device = 17;
+            entry.executable_inode = 29;
+            entry.executable_identity_valid = true;
+            assert!(Process::from_pid(entry.process_id).is_err());
+            #[cfg(windows)]
+            assert!(User::from_logon_id(entry.logon_id).is_err());
+            // Linux's missing-UID path succeeds with an undefined name, rather
+            // than exercising the Windows user-lookup-error fallback.
+            #[cfg(not(windows))]
+            {
+                let user = User::from_logon_id(entry.logon_id).unwrap();
+                assert_eq!(user.user_name, "undefined");
+                assert!(user.user_groups.is_empty());
+            }
+            entry
+        }
+
+        async fn claims_from_entry(entry: &AuditEntry, state: ProxyServerSharedState) -> Claims {
+            Claims::from_audit_entry(
+                entry,
+                IpAddr::from([192, 0, 2, 7]),
+                43210,
+                Some(&mut ConnectionLogger::new(0, 0)),
+                state,
+            )
+            .await
+        }
+
+        fn policy(
+            mode: &str,
+            default_access: &str,
+            path: &str,
+            identity: Value,
+        ) -> ComputedAuthorizationItem {
+            let item: AuthorizationItem = serde_json::from_value(json!({
+                "id": "partial-claims",
+                "mode": mode,
+                "defaultAccess": default_access,
+                "rules": {
+                    "privileges": [{"name": "read", "path": path}],
+                    "identities": [identity],
+                    "roles": [{"name": "reader", "privileges": ["read"]}],
+                    "roleAssignments": [{"role": "reader", "identities": ["caller"]}]
+                }
+            }))
+            .unwrap();
+            ComputedAuthorizationItem::from_authorization_item(item)
+        }
+
+        fn assert_authorization(
+            claims: &Claims,
+            destination: (&str, u16),
+            rules: Option<ComputedAuthorizationItem>,
+            expected: &AuthorizeResult,
+            case: &str,
+        ) {
+            let uri = "/metadata/instance".parse().unwrap();
+            assert!(!proxy_agent_shared::hyper_client::should_skip_sig(
+                &hyper::Method::GET,
+                &uri
+            ));
+            let actual = proxy_authorizer::authorize(
+                destination.0.to_string(),
+                destination.1,
+                &mut ConnectionLogger::new(0, 0),
+                uri,
+                hyper::Method::GET,
+                claims.clone(),
+                rules,
+            );
+            assert!(&actual == expected, "{}: {case}", destination.0);
+        }
+
+        #[tokio::test]
+        async fn preserves_audit_and_client_fields_when_enrichment_is_unavailable() {
+            let mut entry = unavailable_entry();
+            for (is_admin, valid) in [(0, false), (1, true), (2, true)] {
+                entry.is_admin = is_admin;
+                entry.executable_identity_valid = valid;
+                let claims = claims_from_entry(&entry, ProxyServerSharedState::start_new()).await;
+                assert_eq!(claims.userId, entry.logon_id);
+                assert_eq!(claims.processId, entry.process_id);
+                assert_eq!(claims.processExecutableDevice, entry.executable_device);
+                assert_eq!(claims.processExecutableInode, entry.executable_inode);
+                assert_eq!(claims.processExecutableIdentityValid, valid);
+                assert_eq!(claims.runAsElevated, is_admin == 1);
+                assert_eq!(claims.clientIp, "192.0.2.7");
+                assert_eq!(claims.clientPort, 43210);
+                assert_eq!(claims.processName, OsString::from("empty"));
+                assert_eq!(claims.processFullPath, PathBuf::from("empty"));
+                assert_eq!(claims.processCmdLine, "empty");
+                assert_eq!(claims.userName, "undefined");
+                assert!(claims.userGroups.is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_enrichment_does_not_discard_the_other_identity() {
+            let mut entry = unavailable_entry();
+            let state = ProxyServerSharedState::start_new();
+            state
+                .add_user(User {
+                    logon_id: entry.logon_id,
+                    user_name: "synthetic-user".to_string(),
+                    user_groups: vec!["synthetic-group".to_string()],
+                })
+                .await
+                .unwrap();
+            let claims = claims_from_entry(&entry, state).await;
+            assert_eq!(claims.processName, OsString::from("empty"));
+            assert_eq!(claims.userName, "synthetic-user");
+            assert_eq!(claims.userGroups, vec!["synthetic-group"]);
+
+            entry.process_id = std::process::id();
+            let process = Process::from_pid(entry.process_id).unwrap();
+            let claims = claims_from_entry(&entry, ProxyServerSharedState::start_new()).await;
+            assert_eq!(claims.processId, process.pid);
+            assert_eq!(claims.processName, process.name);
+            assert_eq!(claims.processFullPath, process.exe_full_name);
+            // Do not dump the host test process command line on failure.
+            assert!(claims.processCmdLine == process.command_line);
+            assert_eq!(claims.userName, "undefined");
+            assert!(claims.userGroups.is_empty());
+        }
+
+        #[tokio::test]
+        async fn defaults_and_modes_still_apply_to_partial_claims() {
+            let mut entry = unavailable_entry();
+            entry.is_admin = 1;
+            let claims = claims_from_entry(&entry, ProxyServerSharedState::start_new()).await;
+            for destination in DESTINATIONS {
+                assert_authorization(
+                    &claims,
+                    destination,
+                    None,
+                    &AuthorizeResult::Ok,
+                    "no policy",
+                );
+                for (mode, default_access, expected) in [
+                    ("audit", "allow", AuthorizeResult::Ok),
+                    ("enforce", "allow", AuthorizeResult::Ok),
+                    ("audit", "deny", AuthorizeResult::OkWithAudit),
+                    ("enforce", "deny", AuthorizeResult::Forbidden),
+                ] {
+                    // An unmatched privilege must use defaultAccess; this is
+                    // distinct from a matched privilege with a failed identity.
+                    for rules in [
+                        policy(
+                            mode,
+                            default_access,
+                            "/unmatched",
+                            json!({"name": "caller", "userName": "synthetic-user"}),
+                        ),
+                        ComputedAuthorizationItem::from_authorization_item(AuthorizationItem {
+                            id: "partial-claims-no-rules".to_string(),
+                            mode: mode.to_string(),
+                            defaultAccess: default_access.to_string(),
+                            rules: None,
+                        }),
+                    ] {
+                        assert_authorization(
+                            &claims,
+                            destination,
+                            Some(rules),
+                            &expected,
+                            &format!("{mode}, default {default_access}, unmatched or absent rules"),
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn literal_placeholders_can_match_but_missing_constraints_do_not() {
+            let claims =
+                claims_from_entry(&unavailable_entry(), ProxyServerSharedState::start_new()).await;
+            // These are current string collisions, not a desired unknown-identity policy.
+            for (identity, matches) in [
+                (json!({"processName": "empty"}), true),
+                (json!({"userName": "undefined"}), true),
+                // Windows compares path strings; Linux exePath instead checks
+                // kernel executable identity and is not a placeholder-string match.
+                #[cfg(windows)]
+                (json!({"exePath": "empty"}), true),
+                #[cfg(windows)]
+                (json!({"exePath": "synthetic-path"}), false),
+                (
+                    json!({"processName": "empty", "userName": "undefined"}),
+                    true,
+                ),
+                (
+                    json!({"processName": "synthetic-process", "userName": "undefined"}),
+                    false,
+                ),
+                (
+                    json!({"processName": "empty", "userName": "synthetic-user"}),
+                    false,
+                ),
+                (json!({"groupName": "undefined"}), false),
+                (
+                    json!({"userName": "undefined", "groupName": "undefined"}),
+                    false,
+                ),
+            ] {
+                for (mode, denied) in [
+                    ("audit", AuthorizeResult::OkWithAudit),
+                    ("enforce", AuthorizeResult::Forbidden),
+                ] {
+                    let mut identity = identity.clone();
+                    identity["name"] = json!("caller");
+                    // Default allow cannot rescue a failed identity once the
+                    // request matches a privilege; use deny for the positive controls.
+                    let rules = policy(
+                        mode,
+                        if matches { "deny" } else { "allow" },
+                        "/metadata/instance",
+                        identity.clone(),
+                    );
+                    assert_authorization(
+                        &claims,
+                        DESTINATIONS[0],
+                        Some(rules),
+                        &if matches { AuthorizeResult::Ok } else { denied },
+                        &format!("{mode}, identity {identity}"),
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn elevation_gates_are_not_softened_by_partial_claims_or_audit_mode() {
+            let mut entry = unavailable_entry();
+            for elevated in [false, true] {
+                entry.is_admin = i32::from(elevated);
+                let claims = claims_from_entry(&entry, ProxyServerSharedState::start_new()).await;
+                for destination in DESTINATIONS {
+                    let allowed = elevated || destination == DESTINATIONS[0];
+                    for rules in [
+                        None,
+                        Some(policy(
+                            "audit",
+                            "allow",
+                            "/unmatched",
+                            json!({"name": "caller"}),
+                        )),
+                        Some(policy(
+                            "audit",
+                            "deny",
+                            "/metadata/instance",
+                            json!({"name": "caller", "processName": "empty", "userName": "undefined"}),
+                        )),
+                    ] {
+                        assert_authorization(
+                            &claims,
+                            destination,
+                            rules,
+                            &if allowed { AuthorizeResult::Ok } else { AuthorizeResult::Forbidden },
+                            "elevation gate with no policy, default allow, or matching placeholders",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn user_test() {
         let logon_id;
