@@ -671,10 +671,7 @@ pub fn get_process_handler(pid: u32, options: PROCESS_ACCESS_RIGHTS) -> Result<H
     if pid == 0 {
         return Err(Error::GetProcessHandler(
             0,
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Process ID cannot be 0",
-            ),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Process ID cannot be 0"),
         ));
     }
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
