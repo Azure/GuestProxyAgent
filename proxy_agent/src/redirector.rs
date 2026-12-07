@@ -498,11 +498,12 @@ async fn process_alert_only_events(
                 )
                 .await;
                 let message = format!(
-                    "eBPF alert-only connection: timestampUtcNs={}, kernelTimestampNs={}, localIp={}, userName={}, processId={}, processName={}, processFullPath={}, processCmdLine={}, runAsElevated={}, destination={}:{}",
+                    "eBPF alert-only connection: timestampUtcNs={}, kernelTimestampNs={}, localIp={}, userName={}, userId={}, processId={}, processName={}, processFullPath={}, processCmdLine={}, runAsElevated={}, destination={}:{}",
                     record.timestamp_utc_ns,
                     record.kernel_timestamp_ns,
                     local_ip,
                     claims.userName,
+                    claims.userId,
                     claims.processId,
                     claims.processName.to_string_lossy(),
                     claims.processFullPath.display(),
