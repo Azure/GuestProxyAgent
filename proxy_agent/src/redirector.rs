@@ -489,39 +489,29 @@ async fn process_alert_only_events(
                 let destination_port = entry.destination_port_in_host_byte_order();
                 //TODO: handle IPv6 addresses as well
                 let local_ip = Ipv4Addr::from_bits(record.local_ip_address[0].to_be());
-                let message = match crate::proxy::Claims::from_audit_entry(
+                let claims = crate::proxy::Claims::from_audit_entry(
                     &entry,
                     local_ip.into(),
                     0, // not used for alert-only, so just use 0
+                    None, // No logger for alert-only events, use the system logger instead
                     proxy_server_shared_state.clone(),
                 )
-                .await
-                {
-                    Ok(claims) => format!(
-                        "eBPF alert-only connection: timestampUtcNs={}, kernelTimestampNs={}, localIp={}, userName={}, processId={}, processName={}, processFullPath={}, processCmdLine={}, runAsElevated={}, destination={}:{}",
-                        record.timestamp_utc_ns,
-                        record.kernel_timestamp_ns,
-                        local_ip,
-                        claims.userName,
-                        claims.processId,
-                        claims.processName.to_string_lossy(),
-                        claims.processFullPath.display(),
-                        claims.processCmdLine,
-                        claims.runAsElevated,
-                        destination_ip,
-                        destination_port,
-                    ),
-                    Err(err) => format!(
-                        "eBPF alert-only connection: timestampUtcNs={}, kernelTimestampNs={}, localIp={}, userId={}, processId={}, processDetails=unavailable ({err}), destination={}:{}",
-                        record.timestamp_utc_ns,
-                        record.kernel_timestamp_ns,
-                        local_ip,
-                        entry.logon_id,
-                        entry.process_id,
-                        destination_ip,
-                        destination_port,
-                    ),
-                };
+                .await;
+                let message = format!(
+                    "eBPF alert-only connection: timestampUtcNs={}, kernelTimestampNs={}, localIp={}, userName={}, userId={}, processId={}, processName={}, processFullPath={}, processCmdLine={}, runAsElevated={}, destination={}:{}",
+                    record.timestamp_utc_ns,
+                    record.kernel_timestamp_ns,
+                    local_ip,
+                    claims.userName,
+                    claims.userId,
+                    claims.processId,
+                    claims.processName.to_string_lossy(),
+                    claims.processFullPath.display(),
+                    claims.processCmdLine,
+                    claims.runAsElevated,
+                    destination_ip,
+                    destination_port,
+                );
 
                 event_logger::write_event(
                     LoggerLevel::Warn,
