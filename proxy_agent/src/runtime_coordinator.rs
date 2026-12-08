@@ -123,7 +123,7 @@ struct ProxyServerRuntime {
 
 struct RedirectorRuntime {
     cancellation_token: CancellationToken,
-    start_task: JoinHandle<()>,
+    start_task: JoinHandle<crate::common::result::Result<()>>,
 }
 
 pub struct RuntimeCoordinator {
@@ -330,9 +330,7 @@ impl RuntimeCoordinator {
             &self.shared_state,
             redirector_cancellation_token.clone(),
         );
-        let redirector_task = tokio::spawn(async move {
-            redirector.start().await;
-        });
+        let redirector_task = tokio::spawn(async move { redirector.start().await });
         self.redirector_runtime = Some(RedirectorRuntime {
             cancellation_token: redirector_cancellation_token,
             start_task: redirector_task,
@@ -368,19 +366,33 @@ impl RuntimeCoordinator {
     /// It also sets the appropriate status message in the agent status shared state.
     /// Returns `true` if the redirector was successfully stopped, `false` otherwise.
     async fn stop_redirector(&mut self, message: String) -> bool {
-        if let Some(runtime) = self.redirector_runtime.take() {
+        // Attempt to stop the redirector by cancelling its startup task and awaiting its completion.
+        let startup_error = if let Some(runtime) = self.redirector_runtime.take() {
             runtime.cancellation_token.cancel();
-            if let Err(e) = runtime.start_task.await {
-                logger::write_warning(format!("Redirector start task failed while stopping: {e}"));
+            match runtime.start_task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!(
+                    "Redirector startup cancellation cleanup failed: {e}"
+                )),
+                Err(e) => Some(format!("Redirector start task failed while stopping: {e}")),
             }
-        }
+        } else {
+            None
+        };
         let stop_result = redirector::close(
             self.shared_state.get_redirector_shared_state(),
             self.shared_state.get_agent_status_shared_state(),
         )
         .await;
 
-        let stopped = stop_result.is_ok();
+        // Determine if the redirector was successfully stopped based on startup error and stop result.
+        let stopped = startup_error.is_none() && stop_result.is_ok();
+        let message = if let Some(error) = startup_error {
+            logger::write_error(error.clone());
+            format!("{message}. - {error}")
+        } else {
+            message
+        };
         let message = match stop_result {
             Ok(()) => message,
             Err(e) => {
@@ -1468,7 +1480,25 @@ mod tests {
         }
     }
 
-    async fn assert_handoff_close_error_retains_old_listener(candidate_ready: bool) {
+    fn poisoned_bpf_object() -> std::sync::Arc<std::sync::Mutex<crate::redirector::BpfObject>> {
+        let bpf_object = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::redirector::BpfObject::default(),
+        ));
+        let poisoning_object = bpf_object.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoning_object.lock().unwrap();
+            panic!("Injected BPF object lock poisoning for close-error test.");
+        })
+        .join()
+        .is_err());
+        assert!(bpf_object.is_poisoned());
+        bpf_object
+    }
+
+    async fn assert_handoff_close_error_retains_old_listener(
+        candidate_ready: bool,
+        cleanup_during_start: bool,
+    ) {
         let reserved_old = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let old_port = reserved_old.local_addr().unwrap().port();
         let reserved_candidate = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1488,22 +1518,23 @@ mod tests {
             .set_module_state(redirector_status.clone(), AgentStatusModule::Redirector)
             .await
             .unwrap();
-
-        let bpf_object = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::redirector::BpfObject::default(),
-        ));
-        let poisoning_object = bpf_object.clone();
-        assert!(std::thread::spawn(move || {
-            let _guard = poisoning_object.lock().unwrap();
-            panic!("Injected BPF object lock poisoning for close-error test.");
-        })
-        .join()
-        .is_err());
-        assert!(bpf_object.is_poisoned());
         redirector_state
-            .update_bpf_object(bpf_object)
+            .update_bpf_object(poisoned_bpf_object())
             .await
             .unwrap();
+        if cleanup_during_start {
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let stopping = cancellation.clone();
+            let startup_redirector_state = redirector_state.clone();
+            let startup_agent_status = agent_status.clone();
+            coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+                cancellation_token: cancellation,
+                start_task: tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    crate::redirector::close(startup_redirector_state, startup_agent_status).await
+                }),
+            });
+        }
 
         drop(reserved_old);
         let (old_runtime, old_ready) = coordinator
@@ -1550,6 +1581,11 @@ mod tests {
         let selected_port = coordinator.last_selected_local_port;
         let redirector_port = redirector_state.get_local_port().await;
         let provision_flags = provision_state.get_state().await;
+        let bpf_slot_empty = redirector_state
+            .get_bpf_object()
+            .await
+            .map(|object| object.is_none());
+        let startup_joined = coordinator.redirector_runtime.is_none();
         let old_bind_error = TcpListener::bind(("127.0.0.1", old_port))
             .await
             .err()
@@ -1573,9 +1609,24 @@ mod tests {
             "Candidate port was not released: {candidate_rebound:?}",
         );
         assert_eq!(old_port, redirector_port.unwrap());
-        assert_eq!(redirector_status, close_status.status);
-        assert!(close_status.message.contains("Failed to stop Redirector"));
+        assert_eq!(
+            if cleanup_during_start {
+                ModuleState::STOPPED
+            } else {
+                redirector_status
+            },
+            close_status.status,
+        );
+        if cleanup_during_start {
+            assert!(close_status
+                .message
+                .contains("Redirector startup cancellation cleanup failed"));
+        } else {
+            assert!(close_status.message.contains("Failed to stop Redirector"));
+        }
         assert!(close_status.message.contains("BPF object lock is poisoned"));
+        assert!(bpf_slot_empty.unwrap());
+        assert!(startup_joined);
         assert!(!provision_flags
             .unwrap()
             .contains(crate::provision::ProvisionFlags::LISTENER_READY));
@@ -1596,12 +1647,72 @@ mod tests {
 
     #[tokio::test]
     async fn failed_listener_handoff_retains_old_listener_on_close_error() {
-        assert_handoff_close_error_retains_old_listener(false).await;
+        assert_handoff_close_error_retains_old_listener(false, false).await;
     }
 
     #[tokio::test]
     async fn ready_listener_handoff_retains_old_listener_on_close_error() {
-        assert_handoff_close_error_retains_old_listener(true).await;
+        assert_handoff_close_error_retains_old_listener(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_listener_handoff_retains_old_listener_after_startup_cleanup_error() {
+        assert_handoff_close_error_retains_old_listener(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn ready_listener_handoff_retains_old_listener_after_startup_cleanup_error() {
+        assert_handoff_close_error_retains_old_listener(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn stop_redirector_preserves_task_and_close_errors() {
+        for task_panics in [false, true] {
+            let mut coordinator = coordinator();
+            let redirector_state = coordinator.shared_state.get_redirector_shared_state();
+            redirector_state
+                .update_bpf_object(poisoned_bpf_object())
+                .await
+                .unwrap();
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let stopping = cancellation.clone();
+            coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+                cancellation_token: cancellation,
+                start_task: tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    assert!(!task_panics, "Injected redirector task panic.");
+                    Err(crate::common::error::Error::Bpf(
+                        crate::common::error::BpfErrorType::CloseBpfObject(
+                            "Injected first cleanup failure".to_string(),
+                        ),
+                    ))
+                }),
+            });
+
+            let stopped = coordinator
+                .stop_redirector("Test shutdown".to_string())
+                .await;
+            let status = coordinator
+                .shared_state
+                .get_agent_status_shared_state()
+                .get_module_status(AgentStatusModule::Redirector)
+                .await;
+            let slot_empty = redirector_state
+                .get_bpf_object()
+                .await
+                .map(|object| object.is_none());
+            coordinator.shared_state.get_cancellation_token().cancel();
+
+            assert!(!stopped);
+            assert!(coordinator.redirector_runtime.is_none());
+            assert!(slot_empty.unwrap(), "Explicit close was not attempted");
+            assert!(status.message.contains("BPF object lock is poisoned"));
+            if task_panics {
+                assert!(status.message.contains("start task failed while stopping"));
+            } else {
+                assert!(status.message.contains("Injected first cleanup failure"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1625,6 +1736,7 @@ mod tests {
             start_task: tokio::spawn(async move {
                 stopping.cancelled().await;
                 order_tx.send(!old_token.is_cancelled()).unwrap();
+                Ok(())
             }),
         });
 
@@ -1755,6 +1867,7 @@ mod tests {
             start_task: tokio::spawn(async move {
                 stopping.cancelled().await;
                 order_tx.send(!old_token.is_cancelled()).unwrap();
+                Ok(())
             }),
         });
 

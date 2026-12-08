@@ -109,10 +109,11 @@
       "path": ".ai/common-regressions.md",
       "owner_role": "test-owner",
       "status": "draft",
-      "guidance_revision": 10,
-      "evidence_revision": "dedab47f00fd65a4bedbe70e5ff6ef8f605c76ba",
+      "guidance_revision": 11,
+      "evidence_revision": "87260eae1f6b4a8c2cbd939043de78f08394ee8e",
       "sources": [
         "proxy_agent/src/runtime_coordinator.rs",
+        "proxy_agent/src/redirector.rs",
         "proxy_agent/src/shared_state/agent_status_wrapper.rs",
         "proxy_agent/src/proxy/proxy_authorizer.rs",
         "proxy_agent/src/proxy/canonical/mod.rs",
