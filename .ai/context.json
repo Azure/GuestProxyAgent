@@ -109,8 +109,8 @@
       "path": ".ai/common-regressions.md",
       "owner_role": "test-owner",
       "status": "draft",
-      "guidance_revision": 8,
-      "evidence_revision": "2c4d7b10e190afa96160fe7b39041e1e588f33f7",
+      "guidance_revision": 9,
+      "evidence_revision": "723796b9f9babae2795034d19cfea2579965f9b9",
       "sources": [
         "proxy_agent/src/runtime_coordinator.rs",
         "proxy_agent/src/shared_state/agent_status_wrapper.rs",

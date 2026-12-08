@@ -1415,6 +1415,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_port_reselection_records_selection_for_every_listener_state() {
+        let retained_port = 3080;
+        let failed_port = 4000;
+        for state in [
+            ModuleState::RUNNING,
+            ModuleState::STARTING,
+            ModuleState::STOPPED,
+        ] {
+            let mut coordinator = coordinator();
+            set_desired_port(&coordinator, retained_port).await;
+            coordinator.proxy_server_runtime = Some(super::ProxyServerRuntime {
+                local_port: retained_port,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                listener_committed: tokio_util::sync::CancellationToken::new(),
+                thread: None,
+            });
+            coordinator.last_selected_local_port = Some(failed_port);
+            coordinator
+                .shared_state
+                .get_agent_status_shared_state()
+                .set_module_state(
+                    state.clone(),
+                    AgentStatusModule::ProxyListener(retained_port),
+                )
+                .await
+                .unwrap();
+            let before = runtime_status(&coordinator);
+            assert_eq!(retained_port, before.desired_local_port);
+            assert_eq!(state, before.proxy_server_state);
+            assert!(should_reconcile_proxy_port(
+                &before,
+                coordinator.last_selected_local_port,
+            ));
+
+            let ready = coordinator.handoff_proxy_server(retained_port, false).await;
+
+            assert_eq!(state == ModuleState::RUNNING, ready, "State: {state:?}");
+            assert_eq!(
+                Some(retained_port),
+                coordinator.last_selected_local_port,
+                "State: {state:?}",
+            );
+            assert!(
+                !should_reconcile_proxy_port(
+                    &runtime_status(&coordinator),
+                    coordinator.last_selected_local_port,
+                ),
+                "State: {state:?}",
+            );
+            coordinator.shared_state.get_cancellation_token().cancel();
+        }
+    }
+
+    #[tokio::test]
     async fn handoff_cancels_bind_retries_without_overwriting_desired_listener() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let old_port = occupied.local_addr().unwrap().port();
