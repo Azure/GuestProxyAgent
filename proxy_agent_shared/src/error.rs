@@ -70,6 +70,9 @@ pub enum Error {
 
     #[error("InvalidInput: {0}")]
     InvalidInput(String),
+
+    #[error("Failed to get process handler for pid {0} with error: {1}")]
+    GetProcessHandler(u32, std::io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
