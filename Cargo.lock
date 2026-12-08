@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ProxyAgentExt"
-version = "1.0.54"
+version = "1.0.55"
 dependencies = [
  "clap",
  "ctor",
@@ -153,7 +153,7 @@ dependencies = [
 
 [[package]]
 name = "azure-proxy-agent"
-version = "1.0.54"
+version = "1.0.55"
 dependencies = [
  "aya",
  "base64",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "proxy_agent_setup"
-version = "1.0.54"
+version = "1.0.55"
 dependencies = [
  "clap",
  "proxy_agent_shared",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "proxy_agent_shared"
-version = "1.0.54"
+version = "1.0.55"
 dependencies = [
  "chrono",
  "concurrent-queue",
@@ -1208,12 +1208,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryu"
-version = "1.0.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3cb5ba0dc43242ce17de99c180e96db90b235b8a9fdc9543c96d2209116bd9f"
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1269,14 +1263,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.128"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ff5456707a1de34e7e37f2a6fd3d3f808c318259cbd01ab6377795054b483d8"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
- "ryu",
  "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -1974,3 +1969,9 @@ dependencies = [
  "quote",
  "syn 2.0.96",
 ]
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

@@ -84,24 +84,14 @@ impl TcpConnectionContext {
             .await
             {
                 Ok(audit_entry) => {
-                    let claims = match Claims::from_audit_entry(
+                    let claims = Claims::from_audit_entry(
                         &audit_entry,
                         client_source_ip,
                         client_source_port,
+                        Some(&mut logger),
                         proxy_server_shared_state,
                     )
-                    .await
-                    {
-                        Ok(claims) => Some(claims),
-                        Err(e) => {
-                            logger.write(
-                                LoggerLevel::Error,
-                                format!("Failed to get claims from audit entry: {e}"),
-                            );
-                            // return None for claims
-                            None
-                        }
-                    };
+                    .await;
 
                     let host_ip = audit_entry.destination_ipv4_addr().to_string();
                     let host_port = audit_entry.destination_port_in_host_byte_order();
@@ -122,7 +112,7 @@ impl TcpConnectionContext {
                         };
 
                     (
-                        claims,
+                        Some(claims),
                         Some(audit_entry.destination_ipv4_addr()),
                         host_port,
                         Some(audit_entry.address_family),

@@ -24,6 +24,7 @@ use proxy_agent_shared::{logger::LoggerLevel, misc_helpers};
 use std::convert::TryFrom;
 use std::path::PathBuf;
 
+#[cfg_attr(test, derive(Default))]
 pub struct BpfObject {
     ebpf: Option<Ebpf>,
     event_runtime: super::EventTaskRuntime,
