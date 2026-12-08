@@ -1468,6 +1468,142 @@ mod tests {
         }
     }
 
+    async fn assert_handoff_close_error_retains_old_listener(candidate_ready: bool) {
+        let reserved_old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_port = reserved_old.local_addr().unwrap().port();
+        let reserved_candidate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let candidate_port = reserved_candidate.local_addr().unwrap().port();
+        let mut coordinator = coordinator();
+        let agent_status = coordinator.shared_state.get_agent_status_shared_state();
+        let redirector_state = coordinator.shared_state.get_redirector_shared_state();
+        let provision_state = coordinator.shared_state.get_provision_shared_state();
+        let redirector_status = if candidate_ready {
+            ModuleState::STARTING
+        } else {
+            ModuleState::RUNNING
+        };
+        set_desired_port(&coordinator, candidate_port).await;
+        redirector_state.set_local_port(old_port).await.unwrap();
+        agent_status
+            .set_module_state(redirector_status.clone(), AgentStatusModule::Redirector)
+            .await
+            .unwrap();
+
+        let bpf_object = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::redirector::BpfObject::default(),
+        ));
+        let poisoning_object = bpf_object.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoning_object.lock().unwrap();
+            panic!("Injected BPF object lock poisoning for close-error test.");
+        })
+        .join()
+        .is_err());
+        assert!(bpf_object.is_poisoned());
+        redirector_state
+            .update_bpf_object(bpf_object)
+            .await
+            .unwrap();
+
+        drop(reserved_old);
+        let (old_runtime, old_ready) = coordinator
+            .start_proxy_runtime(old_port, Some(Duration::from_secs(8)))
+            .await;
+        let old_token = old_runtime.cancellation_token.clone();
+        // Keep the old listener uncommitted to isolate candidate provisioning.
+        coordinator.proxy_server_runtime = Some(old_runtime);
+        coordinator.last_selected_local_port = Some(old_port);
+        if !old_ready {
+            coordinator
+                .stop_proxy_server("Test cleanup after old listener startup failure.".to_string())
+                .await;
+            coordinator.shared_state.get_cancellation_token().cancel();
+        }
+        assert!(old_ready);
+        let occupied_candidate = if candidate_ready {
+            drop(reserved_candidate);
+            None
+        } else {
+            Some(reserved_candidate)
+        };
+
+        let handed_off = coordinator
+            .handoff_proxy_server(candidate_port, !candidate_ready)
+            .await;
+        let retained_runtime = coordinator.proxy_server_runtime.as_ref().map(|runtime| {
+            (
+                runtime.local_port,
+                runtime.thread.is_some(),
+                runtime.cancellation_token.is_cancelled(),
+            )
+        });
+        let old_cancelled = old_token.is_cancelled();
+        let old_status = agent_status
+            .get_module_status(AgentStatusModule::ProxyListener(old_port))
+            .await;
+        let candidate_status = agent_status
+            .get_module_status(AgentStatusModule::ProxyListener(candidate_port))
+            .await;
+        let close_status = agent_status
+            .get_module_status(AgentStatusModule::Redirector)
+            .await;
+        let selected_port = coordinator.last_selected_local_port;
+        let redirector_port = redirector_state.get_local_port().await;
+        let provision_flags = provision_state.get_state().await;
+        let old_bind_error = TcpListener::bind(("127.0.0.1", old_port))
+            .await
+            .err()
+            .map(|error| error.kind());
+        drop(occupied_candidate);
+        let candidate_rebound = TcpListener::bind(("127.0.0.1", candidate_port)).await;
+
+        coordinator
+            .stop_proxy_server("Test cleanup.".to_string())
+            .await;
+        coordinator.shared_state.get_cancellation_token().cancel();
+
+        assert!(!handed_off);
+        assert_eq!(Some((old_port, true, false)), retained_runtime);
+        assert!(!old_cancelled);
+        assert_eq!(ModuleState::RUNNING, old_status.status);
+        assert_eq!(Some(std::io::ErrorKind::AddrInUse), old_bind_error);
+        assert_eq!(ModuleState::STOPPED, candidate_status.status);
+        assert!(
+            candidate_rebound.is_ok(),
+            "Candidate port was not released: {candidate_rebound:?}",
+        );
+        assert_eq!(old_port, redirector_port.unwrap());
+        assert_eq!(redirector_status, close_status.status);
+        assert!(close_status.message.contains("Failed to stop Redirector"));
+        assert!(close_status.message.contains("BPF object lock is poisoned"));
+        assert!(!provision_flags
+            .unwrap()
+            .contains(crate::provision::ProvisionFlags::LISTENER_READY));
+        assert_eq!(
+            Some(if candidate_ready {
+                old_port
+            } else {
+                candidate_port
+            }),
+            selected_port,
+        );
+        if candidate_ready {
+            assert!(candidate_status.message.contains("Started proxy listener"));
+        } else {
+            assert!(candidate_status.message.contains("Failed to bind"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_listener_handoff_retains_old_listener_on_close_error() {
+        assert_handoff_close_error_retains_old_listener(false).await;
+    }
+
+    #[tokio::test]
+    async fn ready_listener_handoff_retains_old_listener_on_close_error() {
+        assert_handoff_close_error_retains_old_listener(true).await;
+    }
+
     #[tokio::test]
     async fn handoff_cancels_bind_retries_without_overwriting_desired_listener() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
