@@ -563,6 +563,10 @@ impl RuntimeCoordinator {
             .as_ref()
             .map(|runtime| runtime.local_port);
         if old_port == Some(new_port) {
+            // The requested port is the same as the old port, so we just update the last selected local port.
+            // It is a no-op in terms of starting a new listener, as the requested port is already in use.
+            self.last_selected_local_port = Some(new_port);
+
             return self
                 .shared_state
                 .get_agent_status_shared_state()
@@ -604,8 +608,8 @@ impl RuntimeCoordinator {
             return false;
         }
 
-        // Redirect-map updates are skipped because no redirector is active.
-        // When the redirector starts later, it uses the current listener port.
+        // Update a RUNNING redirector in place; otherwise stop any previous-port
+        // startup before retiring its listener. The caller starts the new redirector.
         if redirector_ready_for_policy_update {
             if let Err(e) = self
                 .shared_state
@@ -625,7 +629,30 @@ impl RuntimeCoordinator {
                 self.shared_state.get_access_control_shared_state(),
             )
             .await;
+        } else {
+            // If the redirector is not ready for a policy update, attempt to stop it before shutting down the old listener.
+            if !self
+                .stop_redirector(
+                    "RuntimeCoordinator stopped previous Redirector before listener handoff."
+                        .to_string(),
+                )
+                .await
+            {
+                // Failed to stop the redirector, so we cannot safely proceed with the listener handoff.
+                // as the redirector could still be running, while after we shut down the older listener,
+                // there could be a race/small time window where it still redirecting traffic to the old listener.
+                // Therefore, we must abort the listener-handoff to prevent any traffic disruption.
+
+                logger::write_error(
+                    "Aborting proxy listener handoff due to failure to stop the starting redirector.".to_string(),
+                );
+                self.stop_proxy_runtime(candidate).await;
+                return false;
+            }
         }
+
+        // At this point, the redirector is either ready for a policy update or has been successfully stopped.
+        // We can safely proceed with committing the new listener and stopping the old one.
 
         candidate.listener_committed.cancel();
         self.last_selected_local_port = Some(new_port);
