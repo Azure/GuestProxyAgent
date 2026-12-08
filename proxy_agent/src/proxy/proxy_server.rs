@@ -249,12 +249,13 @@ impl ProxyServer {
                 return;
             }
         };
-        let message = helpers::write_startup_event(
-            "Started proxy listener, ready to accept request",
-            "start",
-            "proxy_server",
-            logger::AGENT_LOGGER_KEY,
+
+        let task = format!(
+            "Started proxy listener on port: {}, ready to accept requests",
+            self.port
         );
+        let message =
+            helpers::write_startup_event(&task, "start", "proxy_server", logger::AGENT_LOGGER_KEY);
         self.set_listener_status(ModuleState::RUNNING, message)
             .await;
         self.signal_listener_ready(Ok(()));
@@ -267,7 +268,7 @@ impl ProxyServer {
                 // use biased select to prioritize the actions in order
                 biased;
                 _ = self.listener_cancellation_token.cancelled() => {
-                    logger::write_warning("cancellation token signal received, stop the listener.".to_string());
+                    logger::write_warning(format!("cancellation token signal received, stop the listener on port: {}."  , self.port));
                     break;
                 }
 
