@@ -280,9 +280,10 @@ impl Redirector {
     const MAX_RETRIES: usize = 5;
     const RETRY_INTERVAL_MS: u64 = 10;
 
-    pub async fn start(&self) {
+    /// Reports cancellation-cleanup errors; startup health is published through module status.
+    pub async fn start(&self) -> Result<()> {
         if self.cancellation_token.is_cancelled() {
-            return;
+            return Ok(());
         }
 
         let message = "eBPF redirector is starting";
@@ -297,15 +298,20 @@ impl Redirector {
             ));
         }
 
-        let level = match self.start_impl().await {
+        self.finish_start(self.start_impl().await).await
+    }
+
+    async fn finish_start(&self, startup_result: Result<()>) -> Result<()> {
+        let mut cleanup_result = Ok(());
+        let level = match startup_result {
             Ok(_) if !self.cancellation_token.is_cancelled() => LoggerLevel::Info,
             Ok(_) => {
-                if let Err(e) = close(
+                cleanup_result = close(
                     self.shared_state.get_redirector_shared_state(),
                     self.shared_state.get_agent_status_shared_state(),
                 )
-                .await
-                {
+                .await;
+                if let Err(e) = &cleanup_result {
                     logger::write_error(format!(
                         "Failed to close redirector after startup cancellation: {e}"
                     ));
@@ -330,6 +336,7 @@ impl Redirector {
             "redirector",
             logger::AGENT_LOGGER_KEY,
         );
+        cleanup_result
     }
 
     async fn start_impl(&self) -> Result<()> {
@@ -675,6 +682,84 @@ pub use windows::update_hostga_redirect_policy;
 mod tests {
     use super::{AlertOnlyEventKey, AlertOnlyEventRateLimiter, ALERT_ONLY_EVENT_LOG_INTERVAL};
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn cancelled_start_completion_returns_cleanup_error_before_empty_slot_close() {
+        let shared_state = crate::shared_state::SharedState::start_all();
+        let redirector_state = shared_state.get_redirector_shared_state();
+        let agent_status = shared_state.get_agent_status_shared_state();
+        let bpf_object = std::sync::Arc::new(std::sync::Mutex::new(super::BpfObject::default()));
+        let poisoning_object = bpf_object.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoning_object.lock().unwrap();
+            panic!("Injected BPF object lock poisoning for startup cleanup.");
+        })
+        .join()
+        .is_err());
+        redirector_state
+            .update_bpf_object(bpf_object)
+            .await
+            .unwrap();
+        let cancellation = shared_state.get_cancellation_token().child_token();
+        let redirector = super::Redirector::new(3080, &shared_state, cancellation.clone());
+        cancellation.cancel();
+
+        let result = redirector.finish_start(Ok(())).await;
+        let slot_empty = redirector_state
+            .get_bpf_object()
+            .await
+            .map(|object| object.is_none());
+        let second_close = super::close(redirector_state, agent_status).await;
+        shared_state.get_cancellation_token().cancel();
+
+        match result {
+            Err(crate::common::error::Error::Bpf(
+                crate::common::error::BpfErrorType::CloseBpfObject(message),
+            )) => assert!(message.contains("BPF object lock is poisoned")),
+            other => panic!("Expected startup cleanup failure, got {other:?}"),
+        }
+        assert!(slot_empty.unwrap());
+        assert!(second_close.is_ok());
+    }
+
+    #[tokio::test]
+    async fn start_completion_preserves_status_driven_startup_failure_and_clean_cancellation() {
+        use proxy_agent_shared::proxy_agent_aggregate_status::ModuleState;
+
+        for startup_failed in [false, true] {
+            let shared_state = crate::shared_state::SharedState::start_all();
+            let agent_status = shared_state.get_agent_status_shared_state();
+            agent_status
+                .set_module_status_message(
+                    "Original startup message".to_string(),
+                    crate::shared_state::agent_status_wrapper::AgentStatusModule::Redirector,
+                )
+                .await
+                .unwrap();
+            let cancellation = shared_state.get_cancellation_token().child_token();
+            let redirector = super::Redirector::new(3080, &shared_state, cancellation.clone());
+            cancellation.cancel();
+            let startup_result = if startup_failed {
+                Err(crate::common::error::Error::Bpf(
+                    crate::common::error::BpfErrorType::FailedToStartRedirector,
+                ))
+            } else {
+                Ok(())
+            };
+
+            let result = redirector.finish_start(startup_result).await;
+            let status = agent_status
+                .get_module_status(
+                    crate::shared_state::agent_status_wrapper::AgentStatusModule::Redirector,
+                )
+                .await;
+            shared_state.get_cancellation_token().cancel();
+
+            assert!(result.is_ok());
+            assert_eq!(ModuleState::STOPPED, status.status);
+            assert_eq!("Original startup message", status.message);
+        }
+    }
 
     #[test]
     fn alert_only_event_logging_is_rate_limited_per_identity() {

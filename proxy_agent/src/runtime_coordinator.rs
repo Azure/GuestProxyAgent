@@ -4,7 +4,7 @@
 //! Manages the proxy server and redirector as one runtime pair.
 //! Listener status is per port; the aggregate follows the desired local port.
 //! Same-port restarts join the previous runtime before reuse.
-//! A selected runtime is retained even if listener startup fails; health is reported separately.
+//! Failed replacement startup stops redirection before retiring the previous listener.
 //! The last selected port survives runtime cleanup to distinguish stops from port changes.
 
 use crate::common::{constants, logger};
@@ -123,7 +123,7 @@ struct ProxyServerRuntime {
 
 struct RedirectorRuntime {
     cancellation_token: CancellationToken,
-    start_task: JoinHandle<()>,
+    start_task: JoinHandle<crate::common::result::Result<()>>,
 }
 
 pub struct RuntimeCoordinator {
@@ -294,7 +294,7 @@ impl RuntimeCoordinator {
 
         // Start the proxy server runtime with the specified local port and
         // do not wait for its startup to complete.
-        let proxy_server_runtime = self.start_proxy_runtime(local_port, None).await;
+        let (proxy_server_runtime, _) = self.start_proxy_runtime(local_port, None).await;
         self.proxy_server_runtime = Some(proxy_server_runtime);
         self.last_selected_local_port = Some(local_port);
 
@@ -330,9 +330,7 @@ impl RuntimeCoordinator {
             &self.shared_state,
             redirector_cancellation_token.clone(),
         );
-        let redirector_task = tokio::spawn(async move {
-            redirector.start().await;
-        });
+        let redirector_task = tokio::spawn(async move { redirector.start().await });
         self.redirector_runtime = Some(RedirectorRuntime {
             cancellation_token: redirector_cancellation_token,
             start_task: redirector_task,
@@ -366,19 +364,35 @@ impl RuntimeCoordinator {
 
     /// It ensures that the redirector is properly stopped before returning.
     /// It also sets the appropriate status message in the agent status shared state.
-    async fn stop_redirector(&mut self, message: String) {
-        if let Some(runtime) = self.redirector_runtime.take() {
+    /// Returns `true` if the redirector was successfully stopped, `false` otherwise.
+    async fn stop_redirector(&mut self, message: String) -> bool {
+        // Attempt to stop the redirector by cancelling its startup task and awaiting its completion.
+        let startup_error = if let Some(runtime) = self.redirector_runtime.take() {
             runtime.cancellation_token.cancel();
-            if let Err(e) = runtime.start_task.await {
-                logger::write_warning(format!("Redirector start task failed while stopping: {e}"));
+            match runtime.start_task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!(
+                    "Redirector startup cancellation cleanup failed: {e}"
+                )),
+                Err(e) => Some(format!("Redirector start task failed while stopping: {e}")),
             }
-        }
+        } else {
+            None
+        };
         let stop_result = redirector::close(
             self.shared_state.get_redirector_shared_state(),
             self.shared_state.get_agent_status_shared_state(),
         )
         .await;
 
+        // Determine if the redirector was successfully stopped based on startup error and stop result.
+        let stopped = startup_error.is_none() && stop_result.is_ok();
+        let message = if let Some(error) = startup_error {
+            logger::write_error(error.clone());
+            format!("{message}. - {error}")
+        } else {
+            message
+        };
         let message = match stop_result {
             Ok(()) => message,
             Err(e) => {
@@ -396,6 +410,7 @@ impl RuntimeCoordinator {
                 "Failed to set Redirector module status message: {e}"
             ));
         }
+        stopped
     }
 
     /// It ensures that the proxy server is properly stopped before returning.
@@ -418,12 +433,12 @@ impl RuntimeCoordinator {
         }
     }
 
-    /// Returns ownership even on startup failure or readiness timeout so it can be tracked and stopped.
+    /// Returns ownership for cleanup and whether awaited listener startup succeeded.
     async fn start_proxy_runtime(
         &self,
         local_port: u16,
         startup_timeout: Option<Duration>,
-    ) -> ProxyServerRuntime {
+    ) -> (ProxyServerRuntime, bool) {
         let agent_status = self.shared_state.get_agent_status_shared_state();
         if let Err(e) = agent_status
             .set_module_state(
@@ -490,9 +505,11 @@ impl RuntimeCoordinator {
             thread,
         };
 
+        let mut ready = false;
         if let Some(timeout) = startup_timeout {
             match tokio::time::timeout(timeout, ready_rx).await {
                 Ok(Ok(Ok(()))) => {
+                    ready = true;
                     logger::write_information(format!(
                         "Proxy listener on port {local_port} is ready."
                     ));
@@ -515,7 +532,7 @@ impl RuntimeCoordinator {
             }
         }
 
-        runtime
+        (runtime, ready)
     }
 
     async fn stop_proxy_runtime(&self, runtime: ProxyServerRuntime) {
@@ -547,7 +564,7 @@ impl RuntimeCoordinator {
         }
     }
 
-    /// Reports whether the requested runtime was selected, not whether its listener is healthy.
+    /// Selects the requested port; failed startup stops interception before retiring the old listener.
     async fn handoff_proxy_server(
         &mut self,
         new_port: u16,
@@ -558,7 +575,17 @@ impl RuntimeCoordinator {
             .as_ref()
             .map(|runtime| runtime.local_port);
         if old_port == Some(new_port) {
-            return true;
+            // The requested port is the same as the old port, so we just update the last selected local port.
+            // It is a no-op in terms of starting a new listener, as the requested port is already in use.
+            self.last_selected_local_port = Some(new_port);
+
+            return self
+                .shared_state
+                .get_agent_status_shared_state()
+                .get_module_status(AgentStatusModule::ProxyListener(new_port))
+                .await
+                .status
+                == ModuleState::RUNNING;
         }
 
         match old_port {
@@ -570,13 +597,31 @@ impl RuntimeCoordinator {
             )),
         }
 
-        // Start the new proxy runtime.
-        let candidate = self
+        // Start the new proxy server runtime with the requested port
+        // and wait for readiness until the timeout.
+        let (candidate, ready) = self
             .start_proxy_runtime(new_port, Some(STARTING_TIMEOUT))
             .await;
+        if !ready {
+            // If the new proxy server runtime is not ready, mark the last selected local port.
+            self.last_selected_local_port = Some(new_port);
 
-        // Redirect-map updates are skipped because no redirector is active.
-        // When the redirector starts later, it uses the current listener port.
+            // Stop the candidate proxy runtime since it failed to start properly.
+            self.stop_proxy_runtime(candidate).await;
+
+            // Stop the redirector if it is running, since the desired listener startup failed.
+            if self.stop_redirector(
+                format!("RuntimeCoordinator stopped Redirector after listener startup failed on port {new_port}."),
+            ).await {
+                self.stop_proxy_server(
+                    "RuntimeCoordinator stopped previous listener after failed handoff.".to_string(),
+                ).await;
+            }
+            return false;
+        }
+
+        // Update a RUNNING redirector in place; otherwise stop any previous-port
+        // startup before retiring its listener. The caller starts the new redirector.
         if redirector_ready_for_policy_update {
             if let Err(e) = self
                 .shared_state
@@ -596,7 +641,30 @@ impl RuntimeCoordinator {
                 self.shared_state.get_access_control_shared_state(),
             )
             .await;
+        } else {
+            // If the redirector is not ready for a policy update, attempt to stop it before shutting down the old listener.
+            if !self
+                .stop_redirector(
+                    "RuntimeCoordinator stopped previous Redirector before listener handoff."
+                        .to_string(),
+                )
+                .await
+            {
+                // Failed to stop the redirector, so we cannot safely proceed with the listener handoff.
+                // as the redirector could still be running, while after we shut down the older listener,
+                // there could be a race/small time window where it still redirecting traffic to the old listener.
+                // Therefore, we must abort the listener-handoff to prevent any traffic disruption.
+
+                logger::write_error(
+                    "Aborting proxy listener handoff due to failure to stop the starting redirector.".to_string(),
+                );
+                self.stop_proxy_runtime(candidate).await;
+                return false;
+            }
         }
+
+        // At this point, the redirector is either ready for a policy update or has been successfully stopped.
+        // We can safely proceed with committing the new listener and stopping the old one.
 
         candidate.listener_committed.cancel();
         self.last_selected_local_port = Some(new_port);
@@ -710,7 +778,7 @@ mod tests {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = occupied.local_addr().unwrap().port();
         set_desired_port(&coordinator, port).await;
-        assert!(coordinator.handoff_proxy_server(port, true).await);
+        assert!(!coordinator.handoff_proxy_server(port, true).await);
         let failed = runtime_status(&coordinator);
         assert!(failed.both_at_ultimate_state());
         assert_eq!(ModuleState::STOPPED, failed.proxy_server_state);
@@ -729,7 +797,10 @@ mod tests {
         assert_eq!(
             serde_json::json!({
                 "fallbacked": true,
-                "reason": format!("{original_error}\r\n"),
+                "reason": format!(
+                    "{}\r\n{original_error}\r\n",
+                    reported["ebpfProgramStatus"]["message"].as_str().unwrap(),
+                ),
             }),
             reported["auditFallback"],
         );
@@ -1356,12 +1427,318 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_port_reselection_records_selection_for_every_listener_state() {
+        let retained_port = 3080;
+        let failed_port = 4000;
+        for state in [
+            ModuleState::RUNNING,
+            ModuleState::STARTING,
+            ModuleState::STOPPED,
+        ] {
+            let mut coordinator = coordinator();
+            set_desired_port(&coordinator, retained_port).await;
+            coordinator.proxy_server_runtime = Some(super::ProxyServerRuntime {
+                local_port: retained_port,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                listener_committed: tokio_util::sync::CancellationToken::new(),
+                thread: None,
+            });
+            coordinator.last_selected_local_port = Some(failed_port);
+            coordinator
+                .shared_state
+                .get_agent_status_shared_state()
+                .set_module_state(
+                    state.clone(),
+                    AgentStatusModule::ProxyListener(retained_port),
+                )
+                .await
+                .unwrap();
+            let before = runtime_status(&coordinator);
+            assert_eq!(retained_port, before.desired_local_port);
+            assert_eq!(state, before.proxy_server_state);
+            assert!(should_reconcile_proxy_port(
+                &before,
+                coordinator.last_selected_local_port,
+            ));
+
+            let ready = coordinator.handoff_proxy_server(retained_port, false).await;
+
+            assert_eq!(state == ModuleState::RUNNING, ready, "State: {state:?}");
+            assert_eq!(
+                Some(retained_port),
+                coordinator.last_selected_local_port,
+                "State: {state:?}",
+            );
+            assert!(
+                !should_reconcile_proxy_port(
+                    &runtime_status(&coordinator),
+                    coordinator.last_selected_local_port,
+                ),
+                "State: {state:?}",
+            );
+            coordinator.shared_state.get_cancellation_token().cancel();
+        }
+    }
+
+    fn poisoned_bpf_object() -> std::sync::Arc<std::sync::Mutex<crate::redirector::BpfObject>> {
+        let bpf_object = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::redirector::BpfObject::default(),
+        ));
+        let poisoning_object = bpf_object.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoning_object.lock().unwrap();
+            panic!("Injected BPF object lock poisoning for close-error test.");
+        })
+        .join()
+        .is_err());
+        assert!(bpf_object.is_poisoned());
+        bpf_object
+    }
+
+    async fn assert_handoff_close_error_retains_old_listener(
+        candidate_ready: bool,
+        cleanup_during_start: bool,
+    ) {
+        let reserved_old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_port = reserved_old.local_addr().unwrap().port();
+        let reserved_candidate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let candidate_port = reserved_candidate.local_addr().unwrap().port();
+        let mut coordinator = coordinator();
+        let agent_status = coordinator.shared_state.get_agent_status_shared_state();
+        let redirector_state = coordinator.shared_state.get_redirector_shared_state();
+        let provision_state = coordinator.shared_state.get_provision_shared_state();
+        let redirector_status = if candidate_ready {
+            ModuleState::STARTING
+        } else {
+            ModuleState::RUNNING
+        };
+        set_desired_port(&coordinator, candidate_port).await;
+        redirector_state.set_local_port(old_port).await.unwrap();
+        agent_status
+            .set_module_state(redirector_status.clone(), AgentStatusModule::Redirector)
+            .await
+            .unwrap();
+        redirector_state
+            .update_bpf_object(poisoned_bpf_object())
+            .await
+            .unwrap();
+        if cleanup_during_start {
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let stopping = cancellation.clone();
+            let startup_redirector_state = redirector_state.clone();
+            let startup_agent_status = agent_status.clone();
+            coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+                cancellation_token: cancellation,
+                start_task: tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    crate::redirector::close(startup_redirector_state, startup_agent_status).await
+                }),
+            });
+        }
+
+        drop(reserved_old);
+        let (old_runtime, old_ready) = coordinator
+            .start_proxy_runtime(old_port, Some(Duration::from_secs(8)))
+            .await;
+        let old_token = old_runtime.cancellation_token.clone();
+        // Keep the old listener uncommitted to isolate candidate provisioning.
+        coordinator.proxy_server_runtime = Some(old_runtime);
+        coordinator.last_selected_local_port = Some(old_port);
+        if !old_ready {
+            coordinator
+                .stop_proxy_server("Test cleanup after old listener startup failure.".to_string())
+                .await;
+            coordinator.shared_state.get_cancellation_token().cancel();
+        }
+        assert!(old_ready);
+        let occupied_candidate = if candidate_ready {
+            drop(reserved_candidate);
+            None
+        } else {
+            Some(reserved_candidate)
+        };
+
+        let handed_off = coordinator
+            .handoff_proxy_server(candidate_port, !candidate_ready)
+            .await;
+        let retained_runtime = coordinator.proxy_server_runtime.as_ref().map(|runtime| {
+            (
+                runtime.local_port,
+                runtime.thread.is_some(),
+                runtime.cancellation_token.is_cancelled(),
+            )
+        });
+        let old_cancelled = old_token.is_cancelled();
+        let old_status = agent_status
+            .get_module_status(AgentStatusModule::ProxyListener(old_port))
+            .await;
+        let candidate_status = agent_status
+            .get_module_status(AgentStatusModule::ProxyListener(candidate_port))
+            .await;
+        let close_status = agent_status
+            .get_module_status(AgentStatusModule::Redirector)
+            .await;
+        let selected_port = coordinator.last_selected_local_port;
+        let redirector_port = redirector_state.get_local_port().await;
+        let provision_flags = provision_state.get_state().await;
+        let bpf_slot_empty = redirector_state
+            .get_bpf_object()
+            .await
+            .map(|object| object.is_none());
+        let startup_joined = coordinator.redirector_runtime.is_none();
+        let old_bind_error = TcpListener::bind(("127.0.0.1", old_port))
+            .await
+            .err()
+            .map(|error| error.kind());
+        drop(occupied_candidate);
+        let candidate_rebound = TcpListener::bind(("127.0.0.1", candidate_port)).await;
+
+        coordinator
+            .stop_proxy_server("Test cleanup.".to_string())
+            .await;
+        coordinator.shared_state.get_cancellation_token().cancel();
+
+        assert!(!handed_off);
+        assert_eq!(Some((old_port, true, false)), retained_runtime);
+        assert!(!old_cancelled);
+        assert_eq!(ModuleState::RUNNING, old_status.status);
+        assert_eq!(Some(std::io::ErrorKind::AddrInUse), old_bind_error);
+        assert_eq!(ModuleState::STOPPED, candidate_status.status);
+        assert!(
+            candidate_rebound.is_ok(),
+            "Candidate port was not released: {candidate_rebound:?}",
+        );
+        assert_eq!(old_port, redirector_port.unwrap());
+        assert_eq!(
+            if cleanup_during_start {
+                ModuleState::STOPPED
+            } else {
+                redirector_status
+            },
+            close_status.status,
+        );
+        if cleanup_during_start {
+            assert!(close_status
+                .message
+                .contains("Redirector startup cancellation cleanup failed"));
+        } else {
+            assert!(close_status.message.contains("Failed to stop Redirector"));
+        }
+        assert!(close_status.message.contains("BPF object lock is poisoned"));
+        assert!(bpf_slot_empty.unwrap());
+        assert!(startup_joined);
+        assert!(!provision_flags
+            .unwrap()
+            .contains(crate::provision::ProvisionFlags::LISTENER_READY));
+        assert_eq!(
+            Some(if candidate_ready {
+                old_port
+            } else {
+                candidate_port
+            }),
+            selected_port,
+        );
+        if candidate_ready {
+            assert!(candidate_status.message.contains("Started proxy listener"));
+        } else {
+            assert!(candidate_status.message.contains("Failed to bind"));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_listener_handoff_retains_old_listener_on_close_error() {
+        assert_handoff_close_error_retains_old_listener(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn ready_listener_handoff_retains_old_listener_on_close_error() {
+        assert_handoff_close_error_retains_old_listener(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn failed_listener_handoff_retains_old_listener_after_startup_cleanup_error() {
+        assert_handoff_close_error_retains_old_listener(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn ready_listener_handoff_retains_old_listener_after_startup_cleanup_error() {
+        assert_handoff_close_error_retains_old_listener(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn stop_redirector_preserves_task_and_close_errors() {
+        for task_panics in [false, true] {
+            let mut coordinator = coordinator();
+            let redirector_state = coordinator.shared_state.get_redirector_shared_state();
+            redirector_state
+                .update_bpf_object(poisoned_bpf_object())
+                .await
+                .unwrap();
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            let stopping = cancellation.clone();
+            coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+                cancellation_token: cancellation,
+                start_task: tokio::spawn(async move {
+                    stopping.cancelled().await;
+                    assert!(!task_panics, "Injected redirector task panic.");
+                    Err(crate::common::error::Error::Bpf(
+                        crate::common::error::BpfErrorType::CloseBpfObject(
+                            "Injected first cleanup failure".to_string(),
+                        ),
+                    ))
+                }),
+            });
+
+            let stopped = coordinator
+                .stop_redirector("Test shutdown".to_string())
+                .await;
+            let status = coordinator
+                .shared_state
+                .get_agent_status_shared_state()
+                .get_module_status(AgentStatusModule::Redirector)
+                .await;
+            let slot_empty = redirector_state
+                .get_bpf_object()
+                .await
+                .map(|object| object.is_none());
+            coordinator.shared_state.get_cancellation_token().cancel();
+
+            assert!(!stopped);
+            assert!(coordinator.redirector_runtime.is_none());
+            assert!(slot_empty.unwrap(), "Explicit close was not attempted");
+            assert!(status.message.contains("BPF object lock is poisoned"));
+            if task_panics {
+                assert!(status.message.contains("start task failed while stopping"));
+            } else {
+                assert!(status.message.contains("Injected first cleanup failure"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn handoff_cancels_bind_retries_without_overwriting_desired_listener() {
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let old_port = occupied.local_addr().unwrap().port();
         let mut coordinator = coordinator();
         set_desired_port(&coordinator, old_port).await;
         coordinator.start_proxy_server(old_port).await;
+        let old_token = coordinator
+            .proxy_server_runtime
+            .as_ref()
+            .unwrap()
+            .cancellation_token
+            .clone();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let stopping = cancellation.clone();
+        let (order_tx, order_rx) = tokio::sync::oneshot::channel();
+        coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+            cancellation_token: cancellation,
+            start_task: tokio::spawn(async move {
+                stopping.cancelled().await;
+                order_tx.send(!old_token.is_cancelled()).unwrap();
+                Ok(())
+            }),
+        });
 
         set_desired_port(&coordinator, 0).await;
         assert!(tokio::time::timeout(
@@ -1370,6 +1747,11 @@ mod tests {
         )
         .await
         .unwrap());
+        assert!(
+            order_rx.await.unwrap(),
+            "Old listener stopped before redirector task completed"
+        );
+        assert!(coordinator.redirector_runtime.is_none());
         let agent_status = coordinator.shared_state.get_agent_status_shared_state();
         let aggregate = agent_status
             .get_module_status(AgentStatusModule::ProxyServer)
@@ -1453,7 +1835,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_desired_runtime_and_policies_replace_healthy_old_listener() {
+    async fn failed_handoff_stops_redirector_before_old_listener() {
         let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = reserved.local_addr().unwrap().port();
         drop(reserved);
@@ -1466,25 +1848,51 @@ mod tests {
         updates.borrow_and_update();
         let redirector_state = coordinator.shared_state.get_redirector_shared_state();
         redirector_state.set_local_port(port).await.unwrap();
+        agent_status
+            .set_module_state(ModuleState::RUNNING, AgentStatusModule::Redirector)
+            .await
+            .unwrap();
+        let old_listener_token = coordinator
+            .proxy_server_runtime
+            .as_ref()
+            .unwrap()
+            .cancellation_token
+            .clone();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let stopping = cancellation.clone();
+        let old_token = old_listener_token.clone();
+        let (order_tx, order_rx) = tokio::sync::oneshot::channel();
+        coordinator.redirector_runtime = Some(super::RedirectorRuntime {
+            cancellation_token: cancellation,
+            start_task: tokio::spawn(async move {
+                stopping.cancelled().await;
+                order_tx.send(!old_token.is_cancelled()).unwrap();
+                Ok(())
+            }),
+        });
 
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let candidate_port = occupied.local_addr().unwrap().port();
         set_desired_port(&coordinator, candidate_port).await;
-        assert!(coordinator.handoff_proxy_server(candidate_port, true).await);
+        assert!(!coordinator.handoff_proxy_server(candidate_port, true).await);
+        assert!(
+            order_rx.await.unwrap(),
+            "Old listener stopped before redirector task completed"
+        );
         assert_eq!(Some(candidate_port), coordinator.last_selected_local_port);
         let failed = agent_status
             .get_module_status(AgentStatusModule::ProxyListener(candidate_port))
             .await;
         assert_eq!(ModuleState::STOPPED, failed.status);
         assert!(failed.message.contains("Failed to bind"));
-        let selected = coordinator.proxy_server_runtime.as_ref().unwrap();
-        assert_eq!(candidate_port, selected.local_port);
-        assert!(selected.thread.is_some());
-        assert!(!selected.cancellation_token.is_cancelled());
+        assert!(coordinator.proxy_server_runtime.is_none());
+        assert!(coordinator.redirector_runtime.is_none());
+        assert!(old_listener_token.is_cancelled());
         assert_eq!(
-            candidate_port,
-            redirector_state.get_local_port().await.unwrap()
+            ModuleState::STOPPED,
+            runtime_status(&coordinator).redirector_state
         );
+        assert_eq!(port, redirector_state.get_local_port().await.unwrap());
         assert!(updates.has_changed().unwrap());
         assert_eq!(ModuleState::STOPPED, updates.borrow().proxy_server_state);
         assert_eq!(
@@ -1561,9 +1969,10 @@ mod tests {
         let mut coordinator = coordinator();
         set_desired_port(&coordinator, port).await;
 
-        let runtime = coordinator
+        let (runtime, ready) = coordinator
             .start_proxy_runtime(port, Some(Duration::from_millis(20)))
             .await;
+        assert!(!ready);
         assert_eq!(port, runtime.local_port);
         assert!(runtime.thread.is_some());
         assert!(!runtime.cancellation_token.is_cancelled());
