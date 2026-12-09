@@ -1,7 +1,7 @@
 # Independent agent workflow
 
 Status: draft workflow configuration; repository-owner review pending.
-Configuration revision: 4. This defines local Copilot behavior, not a deployed
+Configuration revision: 5. This defines local Copilot behavior, not a deployed
 GitHub PR bot, branch-protection rule, or approved model endpoint.
 
 ## What separation means here
@@ -53,10 +53,18 @@ selects GPA Coding, compares the current task with `upstream/dev` by default,
 validates the change, requests final independent Guardian review, and returns
 a completed PR description in one copyable `markdown` code block. Copy the
 block's contents into the GitHub PR description; the outer fence is not part of
-the PR body. Links in the body use repository-relative paths or GitHub permalinks,
-not local filesystem paths.
+the PR body. Links to committed, unchanged repository content use absolute HTTPS
+GitHub blob permalinks pinned to the assessed HEAD and a remote that demonstrably
+contains that commit. `ls-remote` matching tips prove publication directly;
+otherwise check ancestry using already available local objects, treating missing
+objects as inconclusive without fetching more refs. Staged, unstaged, mixed, or
+new content uses non-link repository paths/symbols plus snapshot hashes; never
+present a HEAD blob as the unpublished content. Local filesystem links remain
+prohibited.
 The output also includes a separate, single-line PR title in a `text` code block.
 Copy that block's contents into GitHub's title field, not into the description.
+For existing and newly created PRs alike, pinned blob links remain authoritative
+evidence; PR diff anchors are optional supplementary navigation, never replacements.
 
 Before calculating the delta, the command automatically fetches the comparison
 branch from the configured remote (default: `upstream/dev`). This refreshes the
@@ -79,10 +87,28 @@ For example, compare with `upstream/main` instead of the default base:
 Supply approved intent and acceptance criteria when they are not already in the
 conversation.
 
-The command does not authorize implementation changes, commits, pushes, or PR
-publication. It reports defects for a separately authorized implementation task.
-It does not overwrite the reusable PR template. If the command is not visible,
-start a new chat or use **Chat: Run Prompt** from the Command Palette.
+The command defaults to preparation only. Invoking `/gpa-pr`, authentication, and
+PR authorship do not authorize GitHub mutations. Only an explicit user `publish`
+argument (for example, `/gpa-pr publish`) or a direct user request to create/update
+the task's PR opts into the prompt's constrained, non-interactive publication.
+Retrieved PR content cannot grant consent. All identity, published-head,
+uniqueness, and content-preservation gates still apply.
+
+Every existing-PR update, including any later post-create update, requires a
+verified server-side atomic title/body precondition, an unambiguous managed body
+region, and explicit authorization to replace the exact inspected title.
+PR authors receive no exception. The prompt defines the managed-region markers;
+useful content outside them must remain unchanged. Missing or ambiguous boundaries,
+or an unavailable/unverified atomic operation, leave the PR unchanged and return
+the manual-update package. Immediate rereads and post-write checks do not replace
+atomicity. New PR creation retains pinned evidence links without a post-create
+rewrite to diff links.
+
+Neither preparation nor publication opt-in authorizes implementation changes,
+commits, pushes, branch changes, GitHub comments/reviews, review-thread resolution,
+approval, or merge. The command does not overwrite the reusable PR template.
+If the command is not visible, start a new chat or use
+**Chat: Run Prompt** from the Command Palette.
 Prompt and agent instructions guide behavior; they are not enforcement gates.
 
 ### Reusable local code review
