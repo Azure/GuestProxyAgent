@@ -15,7 +15,7 @@ use crate::redirector::{ip_to_string, AlertOnlyEntry, AuditEntry};
 use crate::shared_state::redirector_wrapper::RedirectorSharedState;
 use aya::programs::{CgroupSockAddr, KProbe};
 use aya::{
-    maps::{HashMap, MapData, RingBuf},
+    maps::{HashMap, MapData, MapError, RingBuf},
     programs::CgroupAttachMode,
 };
 use aya::{Btf, Ebpf, EbpfLoader};
@@ -43,6 +43,22 @@ fn linux_audit_entry_from_array(value: LinuxAuditMapValue) -> AuditEntry {
     entry.executable_inode = u64::from(value[8]) | (u64::from(value[9]) << 32);
     entry.executable_identity_valid = value[10] != 0;
     entry
+}
+
+/// Returns whether an entry was removed; an already absent policy is successful.
+fn check_policy_map_delete_result(
+    result: std::result::Result<(), MapError>,
+) -> std::result::Result<bool, MapError> {
+    match result {
+        Ok(()) => Ok(true),
+        // Aya 0.14 HashMap::remove wraps a missing key in SyscallError, not KeyNotFound.
+        Err(MapError::SyscallError(ref error))
+            if error.io_error.raw_os_error() == Some(libc::ENOENT) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 // BpfObject is a wrapper around Bpf object to interact with Linux eBPF programs and maps
@@ -363,8 +379,8 @@ impl BpfObject {
                 Ok(mut policy_map) => {
                     let key = destination_entry::from_ipv4(dest_ipv4, dest_port);
                     if !redirect {
-                        match policy_map.remove(&key.as_array()) {
-                            Ok(_) => {
+                        match check_policy_map_delete_result(policy_map.remove(&key.as_array())) {
+                            Ok(true) => {
                                 event_logger::write_event(
                                     LoggerLevel::Info,
                                     format!(
@@ -377,8 +393,13 @@ impl BpfObject {
                                     logger::AGENT_LOGGER_KEY,
                                 );
                             }
+                            Ok(false) => {}
                             Err(err) => {
-                                logger::write(format!("Failed to remove destination: {}:{} from policy_map with error: {}. The policy_map may not contain this entry, skip and continue.", ip_to_string(dest_ipv4), dest_port, err));
+                                logger::write_error(format!(
+                                    "Failed to remove destination: {}:{} from policy_map with error: {err:?}",
+                                    ip_to_string(dest_ipv4), dest_port
+                                ));
+                                return false;
                             }
                         };
                     } else {
@@ -799,7 +820,51 @@ mod tests {
 
 #[cfg(test)]
 mod audit_decode_tests {
-    use super::{linux_audit_entry_from_array, LinuxAuditMapValue};
+    use super::{check_policy_map_delete_result, linux_audit_entry_from_array, LinuxAuditMapValue};
+    use aya::{maps::MapError, sys::SyscallError};
+
+    #[test]
+    fn policy_map_delete_accepts_success_and_repeated_absence() {
+        assert!(check_policy_map_delete_result(Ok(())).unwrap());
+        for _ in 0..2 {
+            let missing = MapError::SyscallError(SyscallError {
+                call: "bpf_map_delete_elem",
+                io_error: std::io::Error::from_raw_os_error(libc::ENOENT),
+            });
+            assert!(!check_policy_map_delete_result(Err(missing)).unwrap());
+        }
+    }
+
+    #[test]
+    fn policy_map_delete_preserves_other_errors() {
+        for errno in [libc::EPERM, libc::EBADF, libc::EINVAL] {
+            let error = MapError::SyscallError(SyscallError {
+                call: "bpf_map_delete_elem",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            });
+            let error = check_policy_map_delete_result(Err(error)).unwrap_err();
+            let MapError::SyscallError(error) = error else {
+                panic!("expected the original syscall error");
+            };
+            assert_eq!(error.call, "bpf_map_delete_elem");
+            assert_eq!(error.io_error.raw_os_error(), Some(errno));
+        }
+
+        let error = MapError::SyscallError(SyscallError {
+            call: "bpf_map_delete_elem",
+            io_error: std::io::Error::other("Result: -2"),
+        });
+        let error = check_policy_map_delete_result(Err(error)).unwrap_err();
+        let MapError::SyscallError(error) = error else {
+            panic!("expected the original syscall error");
+        };
+        assert_eq!(error.io_error.raw_os_error(), None);
+        assert_eq!(error.io_error.to_string(), "Result: -2");
+        assert!(matches!(
+            check_policy_map_delete_result(Err(MapError::KeyNotFound)),
+            Err(MapError::KeyNotFound)
+        ));
+    }
 
     #[test]
     fn linux_audit_value_decodes_executable_identity() {
