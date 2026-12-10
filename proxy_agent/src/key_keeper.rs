@@ -1190,6 +1190,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_status_directory_allows_rule_export() {
+        let temp_test_path =
+            env::temp_dir().join(format!("gpa-status-directory-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&temp_test_path).unwrap();
+        let task_path = temp_test_path.clone();
+        let outcome = tokio::spawn(async move {
+            let shared_state = SharedState::start_all();
+            let status_dir = task_path.join("missing").join("logs");
+            let key_keeper = KeyKeeper::new(
+                "127.0.0.1".to_string(),
+                0,
+                task_path.join("keys"),
+                status_dir.clone(),
+                Duration::from_secs(1),
+                &shared_state,
+            );
+
+            assert!(!status_dir.try_exists().unwrap());
+            key_keeper.create_folder_if_not_exists(&key_keeper.status_dir, "status");
+            assert!(status_dir.is_dir());
+
+            let status = key_status_with_wireserver_local_proxy_port(3080);
+            let mut tracker = local_rules::LocalRuleStateTracker::default();
+            assert!(
+                key_keeper
+                    .update_access_control_rules(&status, &mut tracker)
+                    .await
+            );
+            let snapshots = misc_helpers::search_files(
+                &status_dir,
+                &regex::Regex::new(r"^AuthorizationRules_.*\.json$").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(1, snapshots.len());
+            let _: crate::proxy::authorization_rules::AuthorizationRulesForLogging =
+                serde_json::from_slice(&fs::read(&snapshots[0]).unwrap()).unwrap();
+
+            shared_state.cancel_cancellation_token();
+            drop(key_keeper);
+            drop(shared_state);
+        })
+        .await;
+        fs::remove_dir_all(&temp_test_path).unwrap();
+        outcome.unwrap();
+    }
+
+    #[tokio::test]
     async fn local_proxy_port_change_updates_access_control_rules() {
         let mut temp_test_path = env::temp_dir();
         temp_test_path.push("local_proxy_port_change_updates_access_control_rules");
