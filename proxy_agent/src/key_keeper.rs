@@ -159,8 +159,12 @@ impl KeyKeeper {
         self.update_status_message("poll secure channel status task started.".to_string(), true)
             .await;
 
+        // Ensure the key and rules directories exist and are secure
         self.ensure_secure_directory(&self.key_dir, "key");
         self.ensure_secure_directory(&self.rules_dir, "rules");
+
+        // status dir, no need to be secure, just create if not exists
+        self.create_folder_if_not_exists(&self.status_dir, "status");
 
         // acl current executable dir
         #[cfg(windows)]
@@ -681,9 +685,7 @@ impl KeyKeeper {
         access_control_rules_changed
     }
 
-    /// Ensure the directory exists and has secure ACLs.
-    /// If the directory does not exist, it will be created.
-    fn ensure_secure_directory(&self, dir: &Path, dir_kind: &str) {
+    fn create_folder_if_not_exists(&self, dir: &Path, dir_kind: &str) {
         if let Err(e) = misc_helpers::try_create_folder(dir) {
             logger::write_warning(format!(
                 "{dir_kind} folder {} created failed with error {}.",
@@ -696,6 +698,12 @@ impl KeyKeeper {
                 misc_helpers::path_to_string(dir)
             ));
         }
+    }
+
+    /// Ensure the directory exists and has secure ACLs.
+    /// If the directory does not exist, it will be created.
+    fn ensure_secure_directory(&self, dir: &Path, dir_kind: &str) {
+        self.create_folder_if_not_exists(dir, dir_kind);
 
         match acl::acl_directory(dir.to_path_buf()) {
             Ok(()) => {
