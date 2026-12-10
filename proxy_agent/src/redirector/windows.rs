@@ -418,6 +418,7 @@ impl AuditValueEntry {
                 // check the value size is valid for the current entry types
                 if value_size != Self::VALUE_SIZE_NEW && value_size != Self::VALUE_SIZE_LEGACY {
                     return Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                        AUDIT_MAP_NAME.to_string(),
                         "set_value_size".to_string(),
                         format!(
                             "Invalid audit value size: {}, expected: {} or {}",
@@ -465,6 +466,7 @@ impl AuditValueEntry {
                     Self::VALUE_SIZE_NEW => {
                         if entry.buffer.len() < Self::VALUE_SIZE_NEW as usize {
                             return Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                                AUDIT_MAP_NAME.to_string(),
                                 "to_audit_entry".to_string(),
                                 format!(
                                     "Insufficient buffer length {} for canonical audit entry size {}",
@@ -484,6 +486,7 @@ impl AuditValueEntry {
                     Self::VALUE_SIZE_LEGACY => {
                         if entry.buffer.len() < Self::VALUE_SIZE_LEGACY as usize {
                             return Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                                AUDIT_MAP_NAME.to_string(),
                                 "to_audit_entry".to_string(),
                                 format!(
                                     "Insufficient buffer length {} for legacy audit entry size {}",
@@ -501,6 +504,7 @@ impl AuditValueEntry {
                         Ok(value.to_audit_entry())
                     }
                     _ => Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                        AUDIT_MAP_NAME.to_string(),
                         "to_audit_entry".to_string(),
                         format!(
                             "Invalid audit value size read: {}, allocated: {}",
@@ -647,11 +651,17 @@ mod tests {
 
         // Invalid size is rejected for Unknown entries.
         let mut unknown = AuditValueEntry::empty(AuditValueEntry::VALUE_SIZE_NEW + 1);
-        assert!(
-            unknown
-                .set_value_size(AuditValueEntry::VALUE_SIZE_NEW + 1)
-                .is_err(),
-            "an invalid value size should be rejected for unknown entries"
+        let error = unknown
+            .set_value_size(AuditValueEntry::VALUE_SIZE_NEW + 1)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to lookup element 'set_value_size' in BPF map 'audit_map'. Invalid audit value size: {}, expected: {} or {}",
+                AuditValueEntry::VALUE_SIZE_NEW + 1,
+                AuditValueEntry::VALUE_SIZE_NEW,
+                AuditValueEntry::VALUE_SIZE_LEGACY,
+            )
         );
 
         // Any size is a no-op (and never errors) for known variants.
@@ -757,9 +767,17 @@ mod tests {
 
         // Unknown variant with an invalid read_size fails to decode.
         let invalid = AuditValueEntry::empty(AuditValueEntry::VALUE_SIZE_NEW + 1);
-        assert!(
-            invalid.to_audit_entry().is_err(),
-            "decoding an unknown entry with an invalid read_size should fail"
+        assert_eq!(
+            invalid
+                .to_audit_entry()
+                .err()
+                .expect("an invalid read size should fail")
+                .to_string(),
+            format!(
+                "Failed to lookup element 'to_audit_entry' in BPF map 'audit_map'. Invalid audit value size read: {}, allocated: {}",
+                AuditValueEntry::VALUE_SIZE_NEW + 1,
+                AuditValueEntry::max_value_size(),
+            )
         );
     }
 }

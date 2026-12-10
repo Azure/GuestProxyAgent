@@ -92,14 +92,14 @@ pub enum AclErrorType {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BpfErrorType {
-    #[error("Failed to lookup element '{0}' in BPF map 'audit_map'. {1}")]
-    MapLookupElem(String, String),
+    #[error("Failed to lookup element '{1}' in BPF map '{0}'. {2}")]
+    MapLookupElem(String, String, String),
 
-    #[error("Failed to delete element '{0}' in BPF map 'audit_map'. {1}")]
-    MapDeleteElem(String, String),
+    #[error("Failed to delete element '{1}' in BPF map '{0}'. {2}")]
+    MapDeleteElem(String, String, String),
 
-    #[error("Failed to retrieve file descriptor of the BPF map 'audit_map' with error: {0}")]
-    MapFileDescriptor(String),
+    #[error("Failed to retrieve file descriptor of the BPF map '{0}' with error: {1}")]
+    MapFileDescriptor(String, String),
 
     #[error("Failed to get valid map '{0}' in BPF object with error: {1}")]
     GetBpfMap(String, String),
@@ -183,7 +183,7 @@ pub enum WindowsApiErrorType {
 
 #[cfg(test)]
 mod test {
-    use super::{Error, KeyErrorType};
+    use super::{BpfErrorType, Error, KeyErrorType};
     use http::StatusCode;
 
     #[test]
@@ -205,5 +205,43 @@ mod test {
             error.to_string(),
             "Key error: Failed to send acquire key with error: Failed to get response from testurl.com, status code: 500 Internal Server Error"
         );
+    }
+
+    #[test]
+    fn bpf_map_errors_include_map_name() {
+        for map_name in ["audit_map", "policy_map", "alert_only_map"] {
+            let lookup = Error::Bpf(BpfErrorType::MapLookupElem(
+                map_name.to_string(),
+                "test element".to_string(),
+                "Result: -2".to_string(),
+            ));
+            assert_eq!(
+                lookup.to_string(),
+                format!(
+                    "Failed to lookup element 'test element' in BPF map '{map_name}'. Result: -2"
+                )
+            );
+
+            let delete = Error::Bpf(BpfErrorType::MapDeleteElem(
+                map_name.to_string(),
+                "test element".to_string(),
+                "Result: -2".to_string(),
+            ));
+            assert_eq!(
+                delete.to_string(),
+                format!(
+                    "Failed to delete element 'test element' in BPF map '{map_name}'. Result: -2"
+                )
+            );
+
+            let descriptor = Error::Bpf(BpfErrorType::MapFileDescriptor(
+                map_name.to_string(),
+                "test error".to_string(),
+            ));
+            assert_eq!(
+                descriptor.to_string(),
+                format!("Failed to retrieve file descriptor of the BPF map '{map_name}' with error: test error")
+            );
+        }
     }
 }

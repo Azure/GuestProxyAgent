@@ -330,6 +330,7 @@ impl BpfObject {
         )
         .map_err(|e| {
             Error::Bpf(BpfErrorType::MapLookupElem(
+                map_name.to_string(),
                 peer.to_string(),
                 format!("Error: {e}"),
             ))
@@ -337,6 +338,7 @@ impl BpfObject {
 
         if result != 0 {
             return Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                map_name.to_string(),
                 peer.to_string(),
                 format!("Result: {result}"),
             )));
@@ -408,12 +410,14 @@ impl BpfObject {
             bpf_map_delete_elem(map_fd, &key as *const destination_entry_t as *const c_void)
                 .map_err(|e| {
                     Error::Bpf(BpfErrorType::MapDeleteElem(
+                        map_name.to_string(),
                         format!("dest_ipv4: {dest_ipv4}, dest_port: {dest_port}"),
                         format!("Error: {e}"),
                     ))
                 })?;
         if result != 0 {
             return Err(Error::Bpf(BpfErrorType::MapDeleteElem(
+                map_name.to_string(),
                 format!("dest_ipv4: {dest_ipv4}, dest_port: {dest_port}"),
                 format!("Result: {result}"),
             )));
@@ -429,6 +433,7 @@ impl BpfObject {
         let key = AuditKeyEntry::from_peer(peer, key_size)?;
         let result = bpf_map_delete_elem(map_fd, key.value_pointer()).map_err(|e| {
             Error::Bpf(BpfErrorType::MapDeleteElem(
+                audit_map_name.to_string(),
                 peer.to_string(),
                 format!("Error: {e}"),
             ))
@@ -436,6 +441,7 @@ impl BpfObject {
 
         if result != 0 {
             return Err(Error::Bpf(BpfErrorType::MapDeleteElem(
+                audit_map_name.to_string(),
                 peer.to_string(),
                 format!("Result: {result}"),
             )));
@@ -547,8 +553,12 @@ impl BpfObject {
             )));
         }
 
-        let map_fd = bpf_map__fd(bpf_map)
-            .map_err(|e| Error::Bpf(BpfErrorType::MapFileDescriptor(e.to_string())))?;
+        let map_fd = bpf_map__fd(bpf_map).map_err(|e| {
+            Error::Bpf(BpfErrorType::MapFileDescriptor(
+                map_name.to_string(),
+                e.to_string(),
+            ))
+        })?;
         Ok((
             map_fd,
             bpf_map_key_size(bpf_map),

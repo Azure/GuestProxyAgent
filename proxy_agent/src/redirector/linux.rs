@@ -328,6 +328,7 @@ impl BpfObject {
                         match audit_map.get(&key.as_array(), 0) {
                             Ok(value) => Ok(linux_audit_entry_from_array(value)),
                             Err(err) => Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                                audit_map_name.to_string(),
                                 peer.to_string(),
                                 err.to_string(),
                             ))),
@@ -439,6 +440,7 @@ impl BpfObject {
                         let key = sock_addr_audit_key::from_peer(peer)?;
                         audit_map.remove(&key.as_array()).map_err(|err| {
                             Error::Bpf(BpfErrorType::MapDeleteElem(
+                                audit_map_name.to_string(),
                                 peer.to_string(),
                                 format!("Error: {err}"),
                             ))
