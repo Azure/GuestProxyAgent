@@ -159,8 +159,12 @@ impl KeyKeeper {
         self.update_status_message("poll secure channel status task started.".to_string(), true)
             .await;
 
+        // Ensure the key and rules directories exist and are secure
         self.ensure_secure_directory(&self.key_dir, "key");
         self.ensure_secure_directory(&self.rules_dir, "rules");
+
+        // status dir, no need to be secure, just create if not exists
+        self.create_folder_if_not_exists(&self.status_dir, "status");
 
         // acl current executable dir
         #[cfg(windows)]
@@ -681,9 +685,7 @@ impl KeyKeeper {
         access_control_rules_changed
     }
 
-    /// Ensure the directory exists and has secure ACLs.
-    /// If the directory does not exist, it will be created.
-    fn ensure_secure_directory(&self, dir: &Path, dir_kind: &str) {
+    fn create_folder_if_not_exists(&self, dir: &Path, dir_kind: &str) {
         if let Err(e) = misc_helpers::try_create_folder(dir) {
             logger::write_warning(format!(
                 "{dir_kind} folder {} created failed with error {}.",
@@ -696,6 +698,12 @@ impl KeyKeeper {
                 misc_helpers::path_to_string(dir)
             ));
         }
+    }
+
+    /// Ensure the directory exists and has secure ACLs.
+    /// If the directory does not exist, it will be created.
+    fn ensure_secure_directory(&self, dir: &Path, dir_kind: &str) {
+        self.create_folder_if_not_exists(dir, dir_kind);
 
         match acl::acl_directory(dir.to_path_buf()) {
             Ok(()) => {
@@ -1179,6 +1187,53 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn missing_status_directory_allows_rule_export() {
+        let temp_test_path =
+            env::temp_dir().join(format!("gpa-status-directory-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&temp_test_path).unwrap();
+        let task_path = temp_test_path.clone();
+        let outcome = tokio::spawn(async move {
+            let shared_state = SharedState::start_all();
+            let status_dir = task_path.join("missing").join("logs");
+            let key_keeper = KeyKeeper::new(
+                "127.0.0.1".to_string(),
+                0,
+                task_path.join("keys"),
+                status_dir.clone(),
+                Duration::from_secs(1),
+                &shared_state,
+            );
+
+            assert!(!status_dir.try_exists().unwrap());
+            key_keeper.create_folder_if_not_exists(&key_keeper.status_dir, "status");
+            assert!(status_dir.is_dir());
+
+            let status = key_status_with_wireserver_local_proxy_port(3080);
+            let mut tracker = local_rules::LocalRuleStateTracker::default();
+            assert!(
+                key_keeper
+                    .update_access_control_rules(&status, &mut tracker)
+                    .await
+            );
+            let snapshots = misc_helpers::search_files(
+                &status_dir,
+                &regex::Regex::new(r"^AuthorizationRules_.*\.json$").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(1, snapshots.len());
+            let _: crate::proxy::authorization_rules::AuthorizationRulesForLogging =
+                serde_json::from_slice(&fs::read(&snapshots[0]).unwrap()).unwrap();
+
+            shared_state.cancel_cancellation_token();
+            drop(key_keeper);
+            drop(shared_state);
+        })
+        .await;
+        fs::remove_dir_all(&temp_test_path).unwrap();
+        outcome.unwrap();
     }
 
     #[tokio::test]

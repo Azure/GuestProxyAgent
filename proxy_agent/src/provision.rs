@@ -1197,8 +1197,7 @@ mod tests {
             event_threads_shared_state.clone(),
         )
         .await;
-        assert_eq!(
-            true,
+        assert!(
             super::is_proxy_server_provisioned(&provision_shared_state).await,
             "Proxy server must be provisioned after listener is ready"
         );
