@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft Corporation
 // SPDX-License-Identifier: MIT
-// cspell:ignore APPPOOL PCWSTR lmapibuf securitybaseapi lmaccess
+// cspell:ignore APPPOOL PCWSTR lmapibuf securitybaseapi lmaccess WORKGROUPS
 
 use crate::common::{
     error::{Error, WindowsApiErrorType},
@@ -17,7 +17,9 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, // ntdll.dll
     PROCESSINFOCLASS,
 };
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, LUID, NTSTATUS, PSID, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_NO_SUCH_DOMAIN, LUID, NTSTATUS, PSID, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::Authentication::Identity;
 use windows_sys::Win32::Security::Authentication::Identity::{
     LSA_UNICODE_STRING, SECURITY_LOGON_SESSION_DATA,
@@ -157,6 +159,12 @@ fn uses_sid_group_lookup(domain: &str) -> bool {
     ["NT AUTHORITY", "NT SERVICE", "IIS APPPOOL"]
         .iter()
         .any(|namespace| domain.eq_ignore_ascii_case(namespace))
+}
+
+fn should_fallback_to_sid_group_lookup(domain: &str, user_name: &str, status: u32) -> bool {
+    status == ERROR_NO_SUCH_DOMAIN
+        && domain.eq_ignore_ascii_case("WORKGROUP")
+        && user_name.ends_with('$')
 }
 
 // The provider must return NetAPI-owned pages of T, with valid pointers in each
@@ -359,7 +367,18 @@ pub fn get_user(logon_id: u64) -> Result<(String, Vec<String>)> {
         } else {
             format!("{domain}\\{user_name}")
         };
-        get_local_groups_by_name(&domain_user_name)?
+        let (status, groups) = get_local_groups_by_name(&domain_user_name)?;
+        if status == 0 {
+            groups
+        } else if should_fallback_to_sid_group_lookup(&domain, &user_name, status) {
+            get_local_groups_by_sid(session_data.Sid)?
+        } else {
+            let e = std::io::Error::from_raw_os_error(status as i32);
+            logger::write_warning(format!(
+                "NetUserGetLocalGroups '{domain_user_name}' failed ({status}) with os error: {e}"
+            ));
+            groups
+        }
     };
 
     // update user name if it's a built-in user
@@ -370,7 +389,7 @@ pub fn get_user(logon_id: u64) -> Result<(String, Vec<String>)> {
     Ok((user_name, user_groups))
 }
 
-fn get_local_groups_by_name(domain_user_name: &str) -> Result<Vec<String>> {
+fn get_local_groups_by_name(domain_user_name: &str) -> Result<(u32, Vec<String>)> {
     let free = load_net_api_buffer_free()?;
     let mut group_count = 0;
     let mut total_group_count = 0;
@@ -398,14 +417,9 @@ fn get_local_groups_by_name(domain_user_name: &str) -> Result<Vec<String>> {
             let group_name = from_pwstr(group.lgrui0_name);
             user_groups.push(group_name);
         }
-    } else if status != 0 {
-        let e = std::io::Error::from_raw_os_error(status as i32);
-        logger::write_warning(format!(
-            "NetUserGetLocalGroups '{domain_user_name}' failed ({status}) with os error: {e}"
-        ));
     }
 
-    Ok(user_groups)
+    Ok((status, user_groups))
 }
 
 fn from_unicode_string(unicode_string: &LSA_UNICODE_STRING) -> String {
@@ -622,6 +636,36 @@ mod tests {
             "NT SERVICE\u{100}",
         ] {
             assert!(!uses_sid_group_lookup(domain), "{domain}");
+        }
+    }
+
+    #[test]
+    fn sid_groups_workgroup_machine_account_fallback_routing() {
+        for (domain, user) in [
+            ("WORKGROUP", "gb0000004$"),
+            ("workgroup", "gb0000000$"),
+            ("WorkGroup", "machine$"),
+        ] {
+            assert!(should_fallback_to_sid_group_lookup(
+                domain,
+                user,
+                ERROR_NO_SUCH_DOMAIN
+            ));
+        }
+        for (domain, user, status) in [
+            ("WORKGROUPS", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            (" WORKGROUP", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP ", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb0000004", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "$gb0000004", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb$0000004", ERROR_NO_SUCH_DOMAIN),
+            ("EXAMPLE", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb0000004$", 0),
+            ("WORKGROUP", "gb0000004$", 5),
+            ("WORKGROUP", "gb0000004$", ERROR_MORE_DATA),
+        ] {
+            assert!(!should_fallback_to_sid_group_lookup(domain, user, status));
         }
     }
 

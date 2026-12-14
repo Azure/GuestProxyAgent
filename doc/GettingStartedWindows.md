@@ -73,6 +73,12 @@ through other groups or the effective groups in a process token. Ordinary local
 and domain accounts continue to use `NetUserGetLocalGroups` with indirect membership
 enabled. Account and group names are decoded as UTF-16.
 
+For `WORKGROUP\<machine>$` identities, the agent first preserves the ordinary
+`NetUserGetLocalGroups` lookup, including indirect membership. If that call returns
+the specific “no such domain” error 1355, the agent falls back to the direct
+SID-based lookup above. Other statuses and other `WORKGROUP` identities retain
+the ordinary lookup behavior and diagnostics.
+
 The agent processes all enumeration pages. An enumeration failure is propagated
 to the existing identity-error handling rather than returned as a successful empty
 or partial group list. That existing handling can produce invalid-user claims;
