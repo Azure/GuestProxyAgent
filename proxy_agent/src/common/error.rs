@@ -156,6 +156,9 @@ pub enum BpfErrorType {
 #[derive(Debug, thiserror::Error)]
 #[cfg(windows)]
 pub enum WindowsApiErrorType {
+    #[error("Loading function {0} failed with error: {1}")]
+    LoadNetApiFunction(&'static str, libloading::Error),
+
     #[error("Loading function NetUserGetLocalGroups failed with error: {0}")]
     LoadNetUserGetLocalGroups(libloading::Error),
 
