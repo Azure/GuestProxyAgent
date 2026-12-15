@@ -171,10 +171,19 @@ fn should_fallback_to_sid_group_lookup(domain: &str, user_name: &str, status: u3
 // entry until that page is freed. The mapper must return owned values only.
 unsafe fn collect_net_api_pages<T, R>(
     operation: &str,
+    fetch: impl FnMut(*mut *mut T, *mut u32, *mut usize) -> u32,
+    map: impl FnMut(&T) -> Result<Option<R>>,
+) -> Result<Vec<R>> {
+    let free = load_net_api_buffer_free()?;
+    collect_net_api_pages_with_free(operation, free, fetch, map)
+}
+
+unsafe fn collect_net_api_pages_with_free<T, R>(
+    operation: &str,
+    free: NetApiBufferFree,
     mut fetch: impl FnMut(*mut *mut T, *mut u32, *mut usize) -> u32,
     mut map: impl FnMut(&T) -> Result<Option<R>>,
 ) -> Result<Vec<R>> {
-    let free = load_net_api_buffer_free()?;
     let mut resume = 0;
     let mut result = Vec::new();
     // NetAPI enumeration with ERROR_MORE_DATA must be continued to completion;
@@ -596,10 +605,126 @@ pub fn get_process_full_name(handler: isize) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::mem::MaybeUninit;
     use windows_sys::Win32::Foundation::LUID;
     use windows_sys::Win32::Security::Authentication::Identity;
     use windows_sys::Win32::Security::{SID, SID_IDENTIFIER_AUTHORITY};
+
+    #[derive(Default)]
+    struct NetApiPageTracker {
+        active: bool,
+        next_generation: usize,
+        outstanding: HashMap<usize, usize>,
+        releases: HashMap<usize, u32>,
+        release_statuses: HashMap<usize, u32>,
+        violations: Vec<String>,
+    }
+
+    thread_local! {
+        static NET_API_PAGE_TRACKER: RefCell<NetApiPageTracker> =
+            RefCell::new(NetApiPageTracker::default());
+    }
+
+    struct NetApiPageTrackerFixture;
+
+    impl NetApiPageTrackerFixture {
+        fn start() -> Self {
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                *tracker.borrow_mut() = NetApiPageTracker::default();
+                tracker.borrow_mut().active = true;
+            });
+            Self
+        }
+
+        fn assert_released_exactly_once(&self, expected_allocations: usize) {
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                let tracker = tracker.borrow();
+                assert!(tracker.active);
+                assert!(
+                    tracker.outstanding.is_empty(),
+                    "outstanding NetAPI pages: {:?}",
+                    tracker.outstanding
+                );
+                assert!(
+                    tracker.violations.is_empty(),
+                    "NetAPI release violations: {:?}",
+                    tracker.violations
+                );
+                assert_eq!(tracker.releases.len(), expected_allocations);
+                assert!(
+                    tracker.releases.values().all(|count| *count == 1),
+                    "release counts: {:?}",
+                    tracker.releases
+                );
+                assert_eq!(tracker.release_statuses.len(), expected_allocations);
+                assert!(
+                    tracker.release_statuses.values().all(|status| *status == 0),
+                    "NetApiBufferFree statuses: {:?}",
+                    tracker.release_statuses
+                );
+                assert_eq!(tracker.next_generation, expected_allocations);
+            });
+        }
+    }
+
+    impl Drop for NetApiPageTrackerFixture {
+        fn drop(&mut self) {
+            let outstanding = NET_API_PAGE_TRACKER.with(|tracker| {
+                tracker
+                    .borrow_mut()
+                    .outstanding
+                    .drain()
+                    .map(|(pointer, _)| pointer)
+                    .collect::<Vec<_>>()
+            });
+            let free = load_net_api_buffer_free();
+            if let Ok(free) = free {
+                for pointer in outstanding {
+                    unsafe {
+                        free(pointer as *mut c_void);
+                    }
+                }
+            }
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                *tracker.borrow_mut() = NetApiPageTracker::default();
+            });
+        }
+    }
+
+    unsafe extern "system" fn counting_net_api_buffer_free(buffer: *mut c_void) -> u32 {
+        let pointer = buffer as usize;
+        let generation = NET_API_PAGE_TRACKER.with(|tracker| {
+            let mut tracker = tracker.borrow_mut();
+            if let Some(generation) = tracker.outstanding.remove(&pointer) {
+                *tracker.releases.entry(generation).or_default() += 1;
+                Some(generation)
+            } else {
+                tracker
+                    .violations
+                    .push(format!("unexpected release for NetAPI page {pointer:#x}"));
+                None
+            }
+        });
+        if generation.is_none() {
+            return 1;
+        }
+        let free = load_net_api_buffer_free();
+        let status = match free {
+            Ok(free) => free(buffer),
+            Err(_) => 1,
+        };
+        NET_API_PAGE_TRACKER.with(|tracker| {
+            if let Some(generation) = generation {
+                tracker
+                    .borrow_mut()
+                    .release_statuses
+                    .insert(generation, status);
+            }
+        });
+        status
+    }
 
     fn sid_groups_test_sid(rid: u32) -> SID {
         SID {
@@ -625,6 +750,21 @@ mod tests {
             allocate(std::mem::size_of_val(values) as u32, &mut buffer),
             0
         );
+        NET_API_PAGE_TRACKER.with(|tracker| {
+            let mut tracker = tracker.borrow_mut();
+            if !tracker.active {
+                return;
+            }
+            let generation = tracker.next_generation;
+            assert!(
+                tracker
+                    .outstanding
+                    .insert(buffer as usize, generation)
+                    .is_none(),
+                "allocator reused an outstanding NetAPI page"
+            );
+            tracker.next_generation += 1;
+        });
         std::ptr::copy_nonoverlapping(values.as_ptr(), buffer.cast(), values.len());
         buffer.cast()
     }
@@ -736,12 +876,14 @@ mod tests {
 
     #[test]
     fn sid_groups_pagination_owns_names_and_preserves_resume_width() {
+        let deallocation = NetApiPageTrackerFixture::start();
         let mut first = to_pwstr("First\u{7528}\u{6237}");
         let mut second = to_pwstr("Second");
         let mut calls = 0;
         let groups = unsafe {
-            collect_net_api_pages(
+            collect_net_api_pages_with_free(
                 "test enumeration",
+                counting_net_api_buffer_free,
                 |buffer: *mut *mut *mut u16, count, resume| {
                     let name = match calls {
                         0 => {
@@ -772,14 +914,17 @@ mod tests {
         second.fill(0);
         assert_eq!(calls, 2);
         assert_eq!(groups, ["First\u{7528}\u{6237}", "Second"]);
+        deallocation.assert_released_exactly_once(2);
     }
 
     #[test]
     fn sid_groups_pagination_discards_results_on_later_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
         let mut calls = 0;
         let result: Result<Vec<()>> = unsafe {
-            collect_net_api_pages(
+            collect_net_api_pages_with_free(
                 "test members",
+                counting_net_api_buffer_free,
                 |buffer: *mut *mut u32, count, resume| {
                     *buffer = sid_groups_test_page(&[19]);
                     *count = 1;
@@ -795,6 +940,7 @@ mod tests {
             )
         };
         assert_eq!(calls, 2);
+        deallocation.assert_released_exactly_once(2);
         match result {
             Err(Error::Io(operation, error)) => {
                 assert_eq!(operation, "test members");
@@ -806,42 +952,53 @@ mod tests {
 
     #[test]
     fn sid_groups_pagination_drains_after_mapping_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
         let mut calls = 0;
         let mut map_calls = 0;
         let result: Result<Vec<()>> = unsafe {
-            collect_net_api_pages(
+            collect_net_api_pages_with_free(
                 "test members",
+                counting_net_api_buffer_free,
                 |buffer: *mut *mut u32, count, resume| {
-                    *buffer = sid_groups_test_page(&[calls as u32 + 1]);
-                    *count = 1;
                     calls += 1;
                     match calls {
                         1 => {
+                            *buffer = sid_groups_test_page(&[1, 2]);
+                            *count = 2;
                             *resume = 11;
                             ERROR_MORE_DATA
                         }
                         2 => {
+                            *buffer = sid_groups_test_page(&[3]);
+                            *count = 1;
                             assert_eq!(*resume, 11);
                             *resume = 27;
                             ERROR_MORE_DATA
                         }
                         3 => {
+                            *buffer = sid_groups_test_page(&[4]);
+                            *count = 1;
                             assert_eq!(*resume, 27);
                             0
                         }
                         _ => panic!("enumeration was not drained exactly once"),
                     }
                 },
-                |_: &u32| {
+                |value: &u32| {
                     map_calls += 1;
-                    Err(Error::Invalid(
-                        "injected SID validation failure".to_string(),
-                    ))
+                    if *value == 1 {
+                        Ok(Some(()))
+                    } else {
+                        Err(Error::Invalid(
+                            "injected SID validation failure".to_string(),
+                        ))
+                    }
                 },
             )
         };
         assert_eq!(calls, 3);
-        assert_eq!(map_calls, 1);
+        assert_eq!(map_calls, 2);
+        deallocation.assert_released_exactly_once(3);
         match result {
             Err(Error::Invalid(message)) => {
                 assert_eq!(message, "injected SID validation failure");
@@ -852,11 +1009,13 @@ mod tests {
 
     #[test]
     fn sid_groups_pagination_native_error_overrides_mapping_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
         let mut calls = 0;
         let mut map_calls = 0;
         let result: Result<Vec<()>> = unsafe {
-            collect_net_api_pages(
+            collect_net_api_pages_with_free(
                 "test members",
+                counting_net_api_buffer_free,
                 |buffer: *mut *mut u32, count, resume| {
                     calls += 1;
                     if calls == 1 {
@@ -865,6 +1024,8 @@ mod tests {
                         *resume = 1;
                         ERROR_MORE_DATA
                     } else {
+                        *buffer = sid_groups_test_page(&[2]);
+                        *count = 1;
                         5
                     }
                 },
@@ -878,12 +1039,41 @@ mod tests {
         };
         assert_eq!(calls, 2);
         assert_eq!(map_calls, 1);
+        deallocation.assert_released_exactly_once(2);
         match result {
             Err(Error::Io(operation, error)) => {
                 assert_eq!(operation, "test members");
                 assert_eq!(error.raw_os_error(), Some(5));
             }
             other => panic!("expected native continuation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_terminal_mapping_error_frees_page() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages_with_free(
+                "test members",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut u32, count, _| {
+                    *buffer = sid_groups_test_page(&[1]);
+                    *count = 1;
+                    0
+                },
+                |_| {
+                    Err(Error::Invalid(
+                        "injected terminal mapping failure".to_string(),
+                    ))
+                },
+            )
+        };
+        deallocation.assert_released_exactly_once(1);
+        match result {
+            Err(Error::Invalid(message)) => {
+                assert_eq!(message, "injected terminal mapping failure");
+            }
+            other => panic!("expected terminal mapping error, got {other:?}"),
         }
     }
 
