@@ -177,6 +177,10 @@ unsafe fn collect_net_api_pages<T, R>(
     let free = load_net_api_buffer_free()?;
     let mut resume = 0;
     let mut result = Vec::new();
+    // NetAPI enumeration with ERROR_MORE_DATA must be continued to completion;
+    // leaving it open can retain the underlying RPC enumeration state.
+    // https://learn.microsoft.com/windows/win32/api/lmaccess/nf-lmaccess-netlocalgroupgetmembers
+    let mut mapping_error = None;
     loop {
         let previous_resume = resume;
         let mut buffer = null_mut();
@@ -193,14 +197,25 @@ unsafe fn collect_net_api_pages<T, R>(
             if buffer.is_null() {
                 return Err(Error::Invalid(format!("{operation} returned a null page")));
             }
-            for entry in std::slice::from_raw_parts(buffer, count as usize) {
-                if let Some(value) = map(entry)? {
-                    result.push(value);
+            if mapping_error.is_none() {
+                for entry in std::slice::from_raw_parts(buffer, count as usize) {
+                    match map(entry) {
+                        Ok(Some(value)) => result.push(value),
+                        Ok(None) => {}
+                        Err(error) => {
+                            mapping_error = Some(error);
+                            result.clear();
+                            break;
+                        }
+                    }
                 }
             }
         }
         if status == 0 {
-            return Ok(result);
+            return match mapping_error {
+                Some(error) => Err(error),
+                None => Ok(result),
+            };
         }
         if resume == previous_resume {
             return Err(Error::Invalid(format!(
@@ -762,7 +777,7 @@ mod tests {
     #[test]
     fn sid_groups_pagination_discards_results_on_later_error() {
         let mut calls = 0;
-        let result = unsafe {
+        let result: Result<Vec<()>> = unsafe {
             collect_net_api_pages(
                 "test members",
                 |buffer: *mut *mut u32, count, resume| {
@@ -786,6 +801,89 @@ mod tests {
                 assert_eq!(error.raw_os_error(), Some(5));
             }
             other => panic!("expected enumeration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_drains_after_mapping_error() {
+        let mut calls = 0;
+        let mut map_calls = 0;
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages(
+                "test members",
+                |buffer: *mut *mut u32, count, resume| {
+                    *buffer = sid_groups_test_page(&[calls as u32 + 1]);
+                    *count = 1;
+                    calls += 1;
+                    match calls {
+                        1 => {
+                            *resume = 11;
+                            ERROR_MORE_DATA
+                        }
+                        2 => {
+                            assert_eq!(*resume, 11);
+                            *resume = 27;
+                            ERROR_MORE_DATA
+                        }
+                        3 => {
+                            assert_eq!(*resume, 27);
+                            0
+                        }
+                        _ => panic!("enumeration was not drained exactly once"),
+                    }
+                },
+                |_: &u32| {
+                    map_calls += 1;
+                    Err(Error::Invalid(
+                        "injected SID validation failure".to_string(),
+                    ))
+                },
+            )
+        };
+        assert_eq!(calls, 3);
+        assert_eq!(map_calls, 1);
+        match result {
+            Err(Error::Invalid(message)) => {
+                assert_eq!(message, "injected SID validation failure");
+            }
+            other => panic!("expected mapping error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_native_error_overrides_mapping_error() {
+        let mut calls = 0;
+        let mut map_calls = 0;
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages(
+                "test members",
+                |buffer: *mut *mut u32, count, resume| {
+                    calls += 1;
+                    if calls == 1 {
+                        *buffer = sid_groups_test_page(&[1]);
+                        *count = 1;
+                        *resume = 1;
+                        ERROR_MORE_DATA
+                    } else {
+                        5
+                    }
+                },
+                |_: &u32| {
+                    map_calls += 1;
+                    Err(Error::Invalid(
+                        "injected SID validation failure".to_string(),
+                    ))
+                },
+            )
+        };
+        assert_eq!(calls, 2);
+        assert_eq!(map_calls, 1);
+        match result {
+            Err(Error::Io(operation, error)) => {
+                assert_eq!(operation, "test members");
+                assert_eq!(error.raw_os_error(), Some(5));
+            }
+            other => panic!("expected native continuation error, got {other:?}"),
         }
     }
 
