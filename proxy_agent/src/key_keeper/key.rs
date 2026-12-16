@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation
 // SPDX-License-Identifier: MIT
+// cspell:ignore Ctoken
 
 //! This module contains the KeyStatus and Key structs and the logic to latch the key from the wire server.
 //! The KeyStatus struct contains the status of the key and the access control rule details from the wire server.
@@ -37,6 +38,7 @@ use hyper::Uri;
 use proxy_agent_shared::hyper_client;
 use proxy_agent_shared::logger::LoggerLevel;
 use serde_derive::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 #[cfg(windows)]
@@ -216,6 +218,29 @@ impl Clone for Privilege {
     }
 }
 
+fn normalize_dot_segments(path: &str) -> Cow<'_, str> {
+    // Relative rule paths are not origin-form aliases; in particular, `.`
+    // must not become an empty prefix that matches every request.
+    if !path.starts_with('/') || !path.split('/').any(|segment| segment == ".") {
+        return Cow::Borrowed(path);
+    }
+
+    let mut segments = path.split('/').peekable();
+    let mut normalized = Vec::new();
+    while let Some(segment) = segments.next() {
+        if segment == "." {
+            // A final dot represents a trailing slash; keep the other empty
+            // segments so this does not change legacy repeated-slash matching.
+            if segments.peek().is_none() && !normalized.is_empty() {
+                normalized.push("");
+            }
+        } else {
+            normalized.push(segment);
+        }
+    }
+    Cow::Owned(normalized.join("/"))
+}
+
 impl Privilege {
     /// Note: `self.path` and `self.queryParameters` keys/values are expected to be
     /// pre-lowercased (done in `ComputedAuthorizationItem::from_authorization_item`).
@@ -241,9 +266,16 @@ impl Privilege {
             None => (lowered_request_path, None),
         };
 
-        // Normalize backslashes to forward slashes for consistent path matching.
-        let actual_path = actual_path.replace('\\', "/");
-        if actual_path.starts_with(&self.path) {
+        // Normalize request separators and standalone dots on both sides for
+        // matching only; query matching and forwarding still use the original URI.
+        let actual_path = if actual_path.contains('\\') {
+            Cow::Owned(actual_path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(actual_path)
+        };
+        let actual_path = normalize_dot_segments(&actual_path);
+        let privilege_path = normalize_dot_segments(&self.path);
+        if actual_path.starts_with(privilege_path.as_ref()) {
             logger.write(
                 LoggerLevel::Trace,
                 format!("Matched privilege path '{}'", self.path),
@@ -1661,6 +1693,147 @@ mod tests {
             key.key,
             "key mismatch"
         );
+    }
+
+    #[test]
+    fn test_privilege_single_dot_path_matching() {
+        for (path, expected) in [
+            ("/a/.", "/a/"),
+            ("/a/./.", "/a/"),
+            ("/a//./b", "/a//b"),
+            ("/a/./ /b", "/a/ /b"),
+            ("/a/../b", "/a/../b"),
+            ("/.well-known", "/.well-known"),
+            (".", "."),
+            ("./", "./"),
+            ("./metadata", "./metadata"),
+        ] {
+            assert_eq!(super::normalize_dot_segments(path), expected);
+        }
+
+        let mut logger = ConnectionLogger::new(1, 1);
+        let privilege = Privilege {
+            name: "token".to_string(),
+            path: "/metadata/identity/oauth2/token".to_string(),
+            queryParameters: None,
+        };
+        for (path, expected) in [
+            ("/metadata/identity/oauth2/token?", true),
+            ("/metadata/identity/oauth2/./token?", true),
+            ("/metadata/identity/oauth2/%2E/token", true),
+            ("/metadata/identity/oauth2%2F.%2Ftoken", true),
+            ("/metadata/identity/oauth2%2F%2e%2Ftoken", true),
+            ("/metadata/./identity/oauth2/./token", true),
+            ("/metadata/identity/oauth2\\.\\token", true),
+            ("/metadata/identity/oauth2%5C.%5Ctoken", true),
+            ("/metadata/identity/oauth2/token/.", true),
+            ("/metadata/identity/oauth2/.token", false),
+            ("/metadata/identity/oauth2/other/token", false),
+            ("/metadata/identity/oauth2/tokenized", true),
+            ("/metadata/identity/oauth2/token./", true),
+            ("/metadata//identity/oauth2/./token", false),
+            ("/metadata/identity/oauth2/./../token", false),
+            ("/metadata/identity/oauth2/%252E/token", false),
+        ] {
+            let uri: Uri = format!("http://169.254.169.254{path}").parse().unwrap();
+            let decoded = percent_encoding::percent_decode_str(uri.path())
+                .decode_utf8_lossy()
+                .to_lowercase();
+            assert_eq!(
+                privilege.is_match(&mut logger, &uri, &decoded),
+                expected,
+                "{path}"
+            );
+        }
+
+        let dot_privilege = Privilege {
+            name: "dot-token".to_string(),
+            path: "/metadata/identity/./oauth2/token".to_string(),
+            queryParameters: None,
+        };
+        for path in [
+            "/metadata/identity/./oauth2/token",
+            "/metadata/identity/oauth2/token",
+            "/metadata/identity/oauth2/./token",
+        ] {
+            let uri: Uri = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                dot_privilege.is_match(&mut logger, &uri, uri.path()),
+                "{path}"
+            );
+        }
+
+        for relative in [".", "./"] {
+            let relative_privilege = Privilege {
+                name: "relative".to_string(),
+                path: relative.to_string(),
+                queryParameters: None,
+            };
+            for path in ["/", "/metadata", "*"] {
+                let uri: Uri = path.parse().unwrap();
+                assert!(
+                    !relative_privilege.is_match(&mut logger, &uri, uri.path()),
+                    "{relative} must not match {path}"
+                );
+            }
+        }
+
+        let path = "/metadata/identity/oauth2/./token";
+        let uri: Uri = format!("http://169.254.169.254{path}").parse().unwrap();
+        assert_eq!(
+            uri.path(),
+            path,
+            "matching must not change the original URI"
+        );
+
+        let slash_sensitive = Privilege {
+            name: "slash".to_string(),
+            path: "/metadata/identity/oauth2/token/".to_string(),
+            queryParameters: None,
+        };
+        for (path, expected) in [
+            ("/metadata/identity/oauth2/token/.", true),
+            ("/metadata/identity/oauth2/token", false),
+            ("/metadata/identity/oauth2/token//.", true),
+        ] {
+            let uri: Uri = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert_eq!(
+                slash_sensitive.is_match(&mut logger, &uri, uri.path()),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_privilege_single_dot_keeps_query_separate() {
+        let mut logger = ConnectionLogger::new(1, 1);
+        let privilege = Privilege {
+            name: "token".to_string(),
+            path: "/metadata/identity/oauth2/token".to_string(),
+            queryParameters: Some(HashMap::from([(
+                "resource".to_string(),
+                "https://example.test/a/../b".to_string(),
+            )])),
+        };
+        for (path, expected) in [
+            ("/metadata/identity/oauth2/./token?resource=https://example.test/a/../b", true),
+            ("/metadata/identity/oauth2/./token%3Fresource=https://example.test/a/../b", true),
+            ("/metadata/identity/oauth2/./token?resource=https://example.test/a/../b&resource=wrong", true),
+            ("/metadata/identity/oauth2/./token?resource=wrong&resource=https://example.test/a/../b", false),
+            ("/metadata/identity/oauth2/./token?resource=https://example.test/a/b", false),
+            ("/metadata/identity/oauth2/./token%253Fresource=https://example.test/a/../b", false),
+        ] {
+            let uri: Uri = format!("http://169.254.169.254{path}").parse().unwrap();
+            let decoded = percent_encoding::percent_decode_str(uri.path())
+                .decode_utf8_lossy()
+                .to_lowercase();
+            assert_eq!(
+                privilege.is_match(&mut logger, &uri, &decoded),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
