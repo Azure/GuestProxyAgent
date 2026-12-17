@@ -229,7 +229,7 @@ mod tests {
         assert!(retrieved_rules.is_some());
         let retrieved_rules = retrieved_rules.unwrap();
         assert_eq!(rules.id, retrieved_rules.id);
-        assert_eq!(true, retrieved_rules.defaultAllowed);
+        assert!(retrieved_rules.defaultAllowed);
         assert_eq!(
             authorization_rules::AuthorizationMode::Audit,
             retrieved_rules.mode
@@ -253,7 +253,7 @@ mod tests {
         assert!(retrieved_rules.is_some());
         let retrieved_rules = retrieved_rules.unwrap();
         assert_eq!(rules.id, retrieved_rules.id);
-        assert_eq!(false, retrieved_rules.defaultAllowed);
+        assert!(!retrieved_rules.defaultAllowed);
         assert_eq!(
             authorization_rules::AuthorizationMode::Enforce,
             retrieved_rules.mode
