@@ -66,6 +66,23 @@ edits, shell commands, or direct test execution. The final Guardian checks the
 assertions and supplied results independently; it must not claim personal
 execution. A proposed test is not verified behavior.
 
+For new or materially changed external calls that establish continuation or own
+native/session resources, the adversarial design must include an
+application-side error after the native continuation state. It must assert the
+complete required drain, close, release, or rollback sequence and exact error
+precedence. At minimum, cover:
+
+- the final/terminal page succeeds after the application error;
+- a later native drain, close, or continuation call fails;
+- the application-validation failure occurs in the middle of a page, before all
+  entries have been mapped;
+- any resume or completion token fails to advance;
+- a repeat call starts with independent state and does not reuse stale cleanup.
+
+Mapping these states to a mock is not proof of the real external contract. State
+which authoritative source defines each required action and what the mock cannot
+establish.
+
 Relevant GPA hypotheses include shutdown during reconnect/runtime replacement,
 stale state after reconnect, duplicate notifications, suspend/resume, and restart
 between persistence and acknowledgement. Consult

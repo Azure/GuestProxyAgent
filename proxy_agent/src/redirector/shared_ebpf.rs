@@ -110,6 +110,7 @@ impl alert_only_event {
         if bytes.len() != std::mem::size_of::<Self>() {
             return Err(Error::Bpf(BpfErrorType::MapLookupElem(
                 ALERT_ONLY_MAP_NAME.to_string(),
+                ALERT_ONLY_MAP_NAME.to_string(),
                 format!(
                     "Invalid ring-buffer record size for alert_only_event: {}, expected {}",
                     bytes.len(),
@@ -477,6 +478,17 @@ mod tests {
         assert_eq!(audit.logon_id, 42);
         assert_eq!(audit.process_id, 1000);
         assert_eq!(audit.destination_port, 80u16.to_be());
-        assert!(alert_only_event::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        for length in [0, bytes.len() - 1, bytes.len() + 1] {
+            let invalid_bytes = vec![0; length];
+            assert_eq!(
+                alert_only_event::from_bytes(&invalid_bytes)
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "Failed to lookup element 'alert_only_map' in BPF map 'alert_only_map'. Invalid ring-buffer record size for alert_only_event: {length}, expected {}",
+                    bytes.len()
+                )
+            );
+        }
     }
 }

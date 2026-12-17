@@ -57,6 +57,35 @@ The Windows build output includes an unsigned `GuestProxyAgentExtension.cat` gen
 Microsoft production signing is applied later by the official release pipeline; catalogs from local and public CI builds
 are not trusted production artifacts.
 
+## Windows account group lookup
+
+<!-- cspell:ignore APPPOOL -->
+
+For accounts in the `NT AUTHORITY`, `NT SERVICE`, and `IIS APPPOOL` namespaces
+(matched without regard to ASCII case), the agent compares the logon session's
+SID with the direct members of each local group. This supports customer-configured
+local-group membership for built-in service accounts, service virtual accounts,
+and IIS application-pool identities without treating their namespaces as AD domains.
+The existing special handling for SYSTEM logon IDs remains unchanged.
+
+This lookup returns direct local-group membership only, not membership inherited
+through other groups or the effective groups in a process token. Ordinary local
+and domain accounts continue to use `NetUserGetLocalGroups` with indirect membership
+enabled. Account and group names are decoded as UTF-16.
+
+For `WORKGROUP\<machine>$` identities, the agent first preserves the ordinary
+`NetUserGetLocalGroups` lookup, including indirect membership. If that call returns
+the specific “no such domain” error 1355, the agent falls back to the direct
+SID-based lookup above. Other statuses and other `WORKGROUP` identities retain
+the ordinary lookup behavior and diagnostics.
+
+The agent processes all enumeration pages. An enumeration failure is propagated
+to the existing identity-error handling rather than returned as a successful empty
+or partial group list. That existing handling can produce invalid-user claims;
+it does not unconditionally deny every request. Membership enumeration is not an
+atomic snapshot if groups change during the lookup. The existing five-minute user
+cache can delay visibility of membership changes.
+
 ## Building with Docker
 
 If you are prefer an isolated build environment, you can use the Windows Container build image.
