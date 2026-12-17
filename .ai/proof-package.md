@@ -48,6 +48,21 @@ Use local or supplied evidence by default: a reference is not permission to
 retrieve external content or expand approved sources. When no external contract
 is involved, give a short, reasoned Not applicable entry.
 
+For each new or materially changed external call, include an
+`external-contract` matrix in Implementation with these fields:
+
+| Matrix ID / API and dependency or OS version / local caller | Authoritative source, exact section, and provenance | Inputs and preconditions | Terminal and continuation statuses | Owned resources and required drain/close/free ordering | Application-error and later-native-error precedence | Retry/concurrency semantics | Implementation and test/check mapping |
+|---|---|---|---|---|---|---|---|
+| EXT1 | Inspected supplied, repository-local, or externally retrieved source; snapshot/date | Required caller state and units | Include success, failure, partial, and repeat states | Include cleanup after application failure between native calls | State which error is authoritative | State whether completion is serial, resumable, retryable, or concurrent | Source locations plus executed scenario/check IDs |
+
+The source record must identify the exact documentation path or URL, API
+version, relevant status/remarks/error section, and when or from what snapshot it
+was inspected. A URL, FFI declaration, SDK binding, or example without that
+provenance does not verify the contract. Where a source was not approved for
+retrieval or could not be verified, record the unresolved row and human decision.
+For a material R2/R3 continuation, session, handle, transaction, or native
+resource contract, that unresolved row prevents a Complete final assessment.
+
 ## Consolidation rules
 
 Keep all eight headings and required template structure. Each fact has one
@@ -57,6 +72,7 @@ canonical home; other sections use stable IDs and concise references:
 |---|---|---|
 | Requirement and acceptance criteria | Intent (`AC1`, etc.) | Map IDs rather than restating requirements |
 | Approach and external-contract rationale | Implementation (`EXT1`, etc.) | Behavior change describes observable differences, not the approach again |
+| External lifecycle/continuation contract and source provenance | Implementation (`external-contract` matrix; `EXT1`, etc.) | Validation maps each required cleanup/drain action and error-precedence branch to executed tests/checks |
 | Failure impact and operational applicability | Risk (`OP01`-`OP12`) | Link to Validation scenario/check IDs and Uncertainty gap IDs |
 | Preserved contract | Invariants (`INV1`, etc.) | Reference source and Validation scenario/check IDs |
 | Test scenario, assertion, exact execution result, checkpoint, and finding disposition | Validation (`S1`, `CHK1`, existing checkpoint/finding IDs) | Risk, Invariants, and adversarial rows reference these instead of copying test payloads/results |

@@ -226,7 +226,7 @@ mod tests {
             Ok(memory) => {
                 assert_ne!(0, memory, "Memory cannot be 0.");
             }
-            Err(e) => assert!(false, "{}", format!("Failed to get memory: {}", e)),
+            Err(e) => panic!("Failed to get memory: {e}"),
         }
     }
 
