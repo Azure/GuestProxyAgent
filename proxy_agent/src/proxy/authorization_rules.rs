@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation
 // SPDX-License-Identifier: MIT
+// cspell:ignore Ctoken
 
 //! This module contains the logic to authorize the request based on the authorization rules.
 //! The authorization rules is from user inputted access control rules.
@@ -948,7 +949,7 @@ mod tests {
             rules: Some(access_control_rules),
             id: "0".to_string(),
         };
-        let rules = ComputedAuthorizationItem::from_authorization_item(authorization_item);
+        let mut rules = ComputedAuthorizationItem::from_authorization_item(authorization_item);
 
         let attacker_claims = Claims {
             userId: 9999,
@@ -1021,6 +1022,79 @@ mod tests {
         assert!(
             rules.is_allowed(&mut test_logger, url, trusted_claims.clone()),
             "Trusted user must be allowed through percent-encoded path (%2f)"
+        );
+
+        for path in [
+            "/metadata/identity/oauth2/./token?",
+            "/metadata/identity/oauth2/%2E/token",
+            "/metadata/identity/oauth2%2F.%2Ftoken",
+            "/metadata/identity/oauth2%5C.%5Ctoken",
+        ] {
+            let url = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                !rules.is_allowed(&mut test_logger, url, attacker_claims.clone()),
+                "dot spelling must not bypass privilege for attacker: {path}"
+            );
+            let url = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                rules.is_allowed(&mut test_logger, url, trusted_claims.clone()),
+                "dot spelling must match privilege for trusted user: {path}"
+            );
+        }
+
+        for path in [
+            "/metadata/identity/oauth2/./other",
+            "/metadata/identity/oauth2/.token",
+            "/metadata/identity/oauth2/./../token",
+        ] {
+            let url = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                rules.is_allowed(&mut test_logger, url, attacker_claims.clone()),
+                "an unmatched path must still use default access: {path}"
+            );
+        }
+        let mut dot_rules = rules.clone();
+        dot_rules.privileges.get_mut("tokenPrivilege").unwrap().path =
+            "/metadata/identity/./oauth2/token".to_string();
+        for path in [
+            "/metadata/identity/./oauth2/token",
+            "/metadata/identity/oauth2/token",
+            "/metadata/identity/oauth2/./token",
+        ] {
+            let url = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                !dot_rules.is_allowed(&mut test_logger, url, attacker_claims.clone()),
+                "dot-bearing configured privilege must still deny attacker: {path}"
+            );
+            let url = format!("http://169.254.169.254{path}").parse().unwrap();
+            assert!(
+                dot_rules.is_allowed(&mut test_logger, url, trusted_claims.clone()),
+                "dot-bearing configured privilege must still allow trusted user: {path}"
+            );
+        }
+
+        let prefixed = "http://169.254.169.254/metadata/identity/oauth2/./tokenized"
+            .parse()
+            .unwrap();
+        assert!(
+            !rules.is_allowed(&mut test_logger, prefixed, attacker_claims.clone()),
+            "the legacy final-segment prefix must still select the privilege"
+        );
+
+        rules.defaultAllowed = false;
+        let unrelated = "http://169.254.169.254/metadata/identity/oauth2/./other"
+            .parse()
+            .unwrap();
+        assert!(
+            !rules.is_allowed(&mut test_logger, unrelated, attacker_claims.clone()),
+            "an unmatched path must still deny when default access is denied"
+        );
+        let alias = "http://169.254.169.254/metadata/identity/oauth2/./token"
+            .parse()
+            .unwrap();
+        assert!(
+            !rules.is_allowed(&mut test_logger, alias, attacker_claims),
+            "dot spelling must not bypass privilege when default access is denied"
         );
     }
 
