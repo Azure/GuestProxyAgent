@@ -13,13 +13,14 @@
       "path": ".ai/architecture.md",
       "owner_role": "repository-owner",
       "status": "draft",
-      "guidance_revision": 1,
-      "evidence_revision": "fda6fbc517a4eddefed89e072f5b9ec65a9f74a9",
+      "guidance_revision": 2,
+      "evidence_revision": "f396f8db36e6a8278d49043e96922ff72c25cc03",
       "sources": [
         "Cargo.toml",
         "README.md",
         "proxy_agent/src/runtime_coordinator.rs",
         "proxy_agent/src/proxy/proxy_connection.rs",
+        "proxy_agent/src/proxy/connection_limits.rs",
         "proxy_agent_extension/src/service_main.rs"
       ]
     },

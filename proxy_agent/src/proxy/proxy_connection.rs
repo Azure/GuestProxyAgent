@@ -3,6 +3,7 @@
 
 //! This module contains the connection context struct for the proxy listener, and write proxy processing logs to local file.
 
+use super::connection_limits::{Activity, Lease, RequestBodyObserver, TrackedIo, RESPONSE_TIMEOUT};
 use crate::common::config;
 use crate::common::error::Error;
 use crate::common::result::Result;
@@ -13,6 +14,7 @@ use crate::shared_state::redirector_wrapper::RedirectorSharedState;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper::Request;
+use hyper_util::rt::TokioIo;
 use proxy_agent_shared::error::HyperErrorType;
 use proxy_agent_shared::hyper_client;
 use proxy_agent_shared::logger::{self, logger_manager, LoggerLevel};
@@ -25,10 +27,56 @@ use tokio::sync::Mutex;
 pub type RequestBody =
     http_body_util::combinators::BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
 struct Client {
-    sender: http1::SendRequest<RequestBody>,
+    sender: http1::SendRequest<RequestBodyObserver<RequestBody>>,
+    activity: Activity,
+    _driver: DriverGuard,
+}
+
+struct DriverGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for DriverGuard {
+    fn drop(&mut self) {
+        // Tokio abort requests cancellation; the driver's socket-held lease is retained
+        // until its future actually drops, not merely until abort returns.
+        self.0.abort();
+    }
 }
 
 impl Client {
+    async fn connect(
+        host: &str,
+        port: u16,
+        activity: Activity,
+        lease: Lease,
+        mut log_fun: impl FnMut(String) + Send + 'static,
+    ) -> Result<Self> {
+        // TcpStream::connect takes a host/port, returns an owned socket or IO error.
+        // Caller bounds this initialization with CONNECT_TIMEOUT and listener cancellation.
+        let stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .map_err(|e| Error::Io("Connect to proxy upstream".to_string(), e))?;
+        let io = TokioIo::new(TrackedIo::new(stream, activity.clone(), Some(lease), true));
+        // Hyper 1.4 HTTP/1 handshake returns sender + driver; the driver MUST be polled.
+        // Handshake errors propagate; the guard aborts the driver on context destruction.
+        // Reference: locally installed hyper-1.4.1/src/client/conn/http1.rs.
+        let (sender, connection) = http1::handshake(io).await.map_err(|e| {
+            Error::Hyper(HyperErrorType::Custom(
+                "Upstream HTTP handshake failed".to_string(),
+                e,
+            ))
+        })?;
+        let driver = tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                log_fun(format!("Proxy upstream connection failed: {e}"));
+            }
+        });
+        Ok(Self {
+            sender,
+            activity,
+            _driver: DriverGuard(driver),
+        })
+    }
+
     async fn send_request(
         &mut self,
         req: Request<RequestBody>,
@@ -40,7 +88,18 @@ impl Client {
         }
 
         let full_url = req.uri().to_string();
-        self.sender.send_request(req).await.map_err(|e| {
+        let request = req.map(|body| RequestBodyObserver::new(body, self.activity.clone()));
+        // A body EOF is not transport completion: response_expired also resets on
+        // successful upstream writes, preserving uploads still draining Hyper buffers.
+        let response = tokio::select! {
+            response = self.sender.send_request(request) => response,
+            _ = self.activity.response_expired(RESPONSE_TIMEOUT) => {
+                return Err(Error::Hyper(HyperErrorType::HostConnection(
+                    "Upstream response headers timed out after upload inactivity".to_string()
+                )));
+            }
+        };
+        response.map_err(|e| {
             Error::Hyper(HyperErrorType::Custom(
                 format!("Failed to send request to {full_url}"),
                 e,
@@ -62,11 +121,13 @@ pub struct TcpConnectionContext {
 }
 
 impl TcpConnectionContext {
-    pub async fn new(
+    pub(super) async fn new(
         id: u128,
         client_addr: SocketAddr,
         redirector_shared_state: RedirectorSharedState,
         proxy_server_shared_state: ProxyServerSharedState,
+        activity: Activity,
+        lease: Lease,
         #[cfg(windows)] raw_socket_id: usize, // windows only, it is the raw socket id, used to get audit entry from socket stream
     ) -> Self {
         let client_source_ip = client_addr.ip();
@@ -96,20 +157,21 @@ impl TcpConnectionContext {
                     let host_ip = audit_entry.destination_ipv4_addr().to_string();
                     let host_port = audit_entry.destination_port_in_host_byte_order();
                     let mut cloned_logger = logger.clone();
-                    let fun = move |message: String| {
-                        cloned_logger.write(LoggerLevel::Warn, message);
+                    let log_fun = move |message| cloned_logger.write(LoggerLevel::Warn, message);
+                    let sender = match Client::connect(
+                        &host_ip, host_port, activity, lease, log_fun,
+                    )
+                    .await
+                    {
+                        Ok(client) => {
+                            logger.write(
+                                LoggerLevel::Trace,
+                                "Successfully created http sender".to_string(),
+                            );
+                            Ok(Arc::new(Mutex::new(client)))
+                        }
+                        Err(e) => Err(e.to_string()),
                     };
-                    let sender =
-                        match hyper_client::build_http_sender(&host_ip, host_port, fun).await {
-                            Ok(sender) => {
-                                logger.write(
-                                    LoggerLevel::Trace,
-                                    "Successfully created http sender".to_string(),
-                                );
-                                Ok(Arc::new(Mutex::new(Client { sender })))
-                            }
-                            Err(e) => Err(e.to_string()),
-                        };
 
                     (
                         Some(claims),
@@ -454,7 +516,230 @@ fn contains_percent_encoded_byte(value: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::connection_limits::INACTIVITY_TIMEOUT;
     use super::{path_has_nested_percent_encoding, path_has_traversal};
+
+    #[tokio::test(start_paused = true)]
+    async fn trailer_upload_starts_final_response_deadline_without_an_eof_poll() {
+        use super::*;
+        use http_body_util::BodyExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct TrailerBody(u8);
+        impl hyper::body::Body for TrailerBody {
+            type Data = Bytes;
+            type Error = Box<dyn std::error::Error + Send + Sync>;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                let frame = match self.0 {
+                    0 => hyper::body::Frame::data(Bytes::from_static(b"x")),
+                    1 => {
+                        let mut trailers = hyper::HeaderMap::new();
+                        trailers.insert("x-test", hyper::header::HeaderValue::from_static("done"));
+                        hyper::body::Frame::trailers(trailers)
+                    }
+                    _ => panic!("Hyper must not poll upload EOF after trailers"),
+                };
+                self.0 += 1;
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+        }
+        for informational in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let budget = Arc::new(tokio::sync::Semaphore::new(1));
+            let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+            let mut client = Client::connect(
+                "127.0.0.1",
+                listener.local_addr().unwrap().port(),
+                Activity::new(),
+                lease,
+                logger_manager::write_warn,
+            )
+            .await
+            .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("Host", "localhost")
+                .header("Trailer", "x-test")
+                .body(TrailerBody(0).boxed())
+                .unwrap();
+            let started = tokio::time::Instant::now();
+            let error = tokio::select! {
+                result = client.send_request(request) => result.unwrap_err(),
+                _ = async {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    if informational {
+                        peer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                } => panic!("Trailer upload did not enforce the 30-second final-response deadline"),
+            };
+            assert!(
+                error.to_string().contains("response headers timed out"),
+                "{error}"
+            );
+            assert_eq!(started.elapsed(), RESPONSE_TIMEOUT);
+            drop(client);
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await.unwrap();
+            assert!(String::from_utf8_lossy(&received).contains("x-test: done"));
+            assert_eq!(budget.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_upstream_response_body_drops_driver_socket() {
+        use super::*;
+        use http_body_util::{BodyExt, Empty};
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+        let mut client = Client::connect(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            Activity::new(),
+            lease,
+            logger_manager::write_warn,
+        )
+        .await
+        .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx")
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+                    .boxed(),
+            )
+            .unwrap();
+        let response = client.send_request(request).await.unwrap();
+        let started = tokio::time::Instant::now();
+        assert!(response.into_body().collect().await.is_err());
+        assert_eq!(started.elapsed(), INACTIVITY_TIMEOUT);
+        assert_eq!(budget.available_permits(), 1);
+        drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_response_timeout_aborts_driver_and_releases_socket_lease() {
+        use super::*;
+        use http_body_util::{BodyExt, Empty};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+        let mut client = Client::connect(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            Activity::new(),
+            lease,
+            logger_manager::write_warn,
+        )
+        .await
+        .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let request = Request::builder()
+            .uri("/")
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+                    .boxed(),
+            )
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let error = client.send_request(request).await.unwrap_err();
+        assert!(
+            error.to_string().contains("response headers timed out"),
+            "{error}"
+        );
+        assert_eq!(started.elapsed(), RESPONSE_TIMEOUT);
+        assert_eq!(budget.available_permits(), 0);
+        drop(client);
+        let mut data = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            peer.read_to_end(&mut data),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!data.is_empty());
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn early_upstream_response_does_not_wait_for_upload_eof() {
+        use super::*;
+        use http_body_util::{BodyExt, Full};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+        let mut client = Client::connect(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            Activity::new(),
+            lease,
+            logger_manager::write_warn,
+        )
+        .await
+        .unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        let server = tokio::spawn(async move {
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    TokioIo::new(peer),
+                    hyper::service::service_fn(|_request| async {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                            Bytes::from_static(b"early"),
+                        )))
+                    }),
+                )
+                .await
+        });
+        struct PendingBody;
+        impl hyper::body::Body for PendingBody {
+            type Data = Bytes;
+            type Error = Box<dyn std::error::Error + Send + Sync>;
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>>
+            {
+                std::task::Poll::Pending
+            }
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .body(PendingBody.boxed())
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.send_request(request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "early"
+        );
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.available_permits(), 1);
+    }
 
     #[test]
     fn clean_paths_are_not_traversal() {

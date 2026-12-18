@@ -33,6 +33,7 @@
 
 pub mod authorization_rules;
 pub mod canonical;
+mod connection_limits;
 pub mod proxy_authorizer;
 pub mod proxy_connection;
 pub mod proxy_server;
