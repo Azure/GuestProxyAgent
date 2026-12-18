@@ -23,6 +23,22 @@ flowchart TD
     F --> G["Azure Host / Kusto"]
 ```
 
+## Telemetry events and Kusto tables
+
+The [TelemetryEvent enum](../proxy_agent_shared/src/telemetry/telemetry_event.rs)
+represents the producer variants. The following backend destinations are
+user-provided mappings, not routing configured by the Rust enum:
+
+| Telemetry event variant | Kusto destination table |
+|---|---|
+| `GenericLogsEvent` | `GuestAgentGenericLogs` |
+| `ExtensionEvent` | `GuestAgentExtensionEvents` |
+| `PerfCounterEvent` | `GuestAgentPerformanceCounterEvents` |
+
+See the [current Kusto query catalog](KustoQueries.md) for query purposes,
+adapters, and signal availability. Destination names do not establish that every
+counter exists; backend column mappings and query execution remain unverified.
+
 ## Stage 1 — Production (in-memory)
 
 File: `proxy_agent_shared/src/telemetry/event_logger.rs`
@@ -154,6 +170,12 @@ such as the extension):
   (60s flush + 300s read interval).
 - **Extension status events** take up to ~2 minutes (60s flush + 60s read
   interval).
+
+## Monitoring queries
+
+Maintain the [current Kusto catalog](KustoQueries.md) with code and telemetry
+changes. Git release tags preserve the catalog committed at their target
+commits; no separate per-release catalog rename or copy is needed.
 
 ## Connection resource protection
 
