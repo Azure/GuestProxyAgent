@@ -23,6 +23,22 @@ flowchart TD
     F --> G["Azure Host / Kusto"]
 ```
 
+## Telemetry events and Kusto tables
+
+The [TelemetryEvent enum](../proxy_agent_shared/src/telemetry/telemetry_event.rs)
+represents the producer variants. The following backend destinations are
+user-provided mappings, not routing configured by the Rust enum:
+
+| Telemetry event variant | Kusto destination table |
+|---|---|
+| `GenericLogsEvent` | `GuestAgentGenericLogs` |
+| `ExtensionEvent` | `GuestAgentExtensionEvents` |
+| `PerfCounterEvent` | `GuestAgentPerformanceCounterEvents` |
+
+See the [current Kusto query catalog](KustoQueries.md) for query purposes,
+adapters, and signal availability. Destination names do not establish that every
+counter exists; backend column mappings and query execution remain unverified.
+
 ## Stage 1 — Production (in-memory)
 
 File: `proxy_agent_shared/src/telemetry/event_logger.rs`
@@ -154,3 +170,66 @@ such as the extension):
   (60s flush + 300s read interval).
 - **Extension status events** take up to ~2 minutes (60s flush + 60s read
   interval).
+
+## Monitoring queries
+
+Maintain the [current Kusto catalog](KustoQueries.md) with code and telemetry
+changes. Git release tags preserve the catalog committed at their target
+commits; no separate per-release catalog rename or copy is needed.
+
+## Connection resource protection
+
+The [proxy listener](../proxy_agent/src/proxy/proxy_server.rs) classifies descriptor
+exhaustion separately from other accept errors. All accept errors use a
+cancellation-aware retry delay starting at 100 ms, doubling to a 5-second cap.
+The first failure is logged immediately; ongoing failures produce summaries at
+most once per 30 seconds with listener port, class, total failures, suppressed
+messages, elapsed milliseconds, and next retry delay. Successful acceptance
+emits a recovery event and resets the streak. Flapping failures can still emit
+repeated first-failure/recovery pairs; these events are not globally deduplicated.
+
+After 30 seconds of consecutive failures, aggregate listener
+`states.acceptHealth` becomes `degraded`; successful acceptance restores
+`healthy`. This diagnostic does not change `ModuleState`, authorization, or
+soft-audit fallback. Stop/start transitions clear stale accept health.
+
+[Connection admission](../proxy_agent/src/proxy/connection_limits.rs) is shared
+across all listener runtimes in the process:
+
+- Linux: capacity is `min(256, (soft RLIMIT_NOFILE - 128) / 2)`, with saturating
+  subtraction. A failed limit query or capacity below one stops listener startup
+  with an explicit error. The limit is sampled once per process; changing it
+  requires a restart to recalculate the budget.
+- Windows: the budget is 256 connections; Winsock does not use POSIX descriptor
+  limits.
+- One permit covers the downstream socket and its upstream socket. The permit
+  remains held by socket owners, including an upstream driver being cancelled.
+  An idle pre-accept reservation is released after 100 ms so overlapping
+  listeners can share the last permit. There is one admission waiter per listener
+  and no additional user-space connection queue; the OS listen backlog still
+  applies.
+- The Linux calculation allocates 128 descriptors for control-plane work,
+  listeners, runtime infrastructure, logging, and telemetry. This is a budget,
+  not a guarantee against unrelated descriptor leaks or more than 128 other
+  descriptors. Service limits are not raised automatically.
+
+The [connection context](../proxy_agent/src/proxy/proxy_connection.rs) owns its
+upstream HTTP driver; destroying the context aborts that driver. Initialization,
+including identity lookup and upstream connect/handshake, has a cancellation-aware
+10-second deadline. Hyper enforces a 10-second HTTP header-read deadline, which
+also bounds idle time while waiting for the next request headers.
+
+After request-body exhaustion (including terminal trailers), upstream response headers have a 30-second
+deadline, extended by successful upstream writes so buffered uploads can finish.
+An early final response does not wait for body exhaustion. Actual bytes read or
+written on either socket refresh a shared 60-second inactivity deadline, bounding
+idle connections and stalled body transfers without limiting total transfer
+duration. Opposite-direction progress counts as activity for duplex transfers;
+this is not an independent per-direction bandwidth or minimum-rate policy.
+The existing 30-second listener-retirement drain deadline remains in effect.
+
+Timeouts close the connection and produce diagnostics; a response-header timeout
+uses the existing closed `502` response path when a response can still be sent.
+An upstream header-time success summary does not prove that the entire streamed
+response body was delivered; later body/inactivity failures have separate logs.
+Fixed limits and deadlines require workload calibration before production rollout.

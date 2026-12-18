@@ -21,6 +21,7 @@
 //! tokio::spawn(proxy_server.start());
 //! ```
 
+use super::connection_limits::{self, Activity, Lease, TrackedIo};
 use super::proxy_authorizer::AuthorizeResult;
 use super::proxy_connection::{ConnectionLogger, HttpConnectionContext, TcpConnectionContext};
 use crate::common::config;
@@ -67,6 +68,103 @@ const START_LISTENER_RETRY_COUNT: u16 = 5;
 const START_LISTENER_RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 // Timeout duration for draining connections before forcefully shutting down.
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+// Minimum interval between summaries of an ongoing accept-failure streak. Also used
+// as the elapsed-time threshold for diagnostic degradation on a later failed accept.
+const ACCEPT_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
+// Per-listener retry and reporting state. Every accept error belongs to the same streak
+// until a successful accept resets it; classification changes the label, not retry policy.
+// This state never changes authorization, ModuleState, or the coordinator's fallback rules.
+struct AcceptFailures {
+    // First failure in the current streak; None means no recovery event is needed.
+    started: Option<tokio::time::Instant>,
+    // Last emitted error/summary, used to suppress repeated messages within the interval.
+    last_report: tokio::time::Instant,
+    // Absolute retry deadline retained across unrelated select wakeups and task reaping.
+    retry_at: tokio::time::Instant,
+    // Delay for the next attempt: starts at 100 ms and doubles up to five seconds.
+    delay: Duration,
+    // Saturating count of all failures in this streak, including those actually logged.
+    total: u64,
+    // Failures not logged since the previous report; excludes the reporting failure itself.
+    suppressed: u64,
+    // Diagnostic threshold crossed on a failed accept, not an independent timer callback.
+    degraded: bool,
+}
+
+impl AcceptFailures {
+    // Creates an immediately eligible first attempt with no outstanding failure history.
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            started: None,
+            last_report: now,
+            retry_at: now,
+            delay: Duration::ZERO,
+            total: 0,
+            suppressed: 0,
+            degraded: false,
+        }
+    }
+
+    // Advances retry/health state on every error, even when logging is suppressed.
+    // Returns a message for the first failure or an elapsed reporting interval; None
+    // means only the log was suppressed, not that the error or backoff was ignored.
+    fn record(&mut self, error: &std::io::Error, port: u16) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        let first = self.started.is_none();
+        let started = *self.started.get_or_insert(now);
+        self.total = self.total.saturating_add(1);
+        self.delay = (self.delay * 2)
+            .max(Duration::from_millis(100))
+            .min(Duration::from_secs(5));
+        self.retry_at = now + self.delay;
+        self.degraded = now.duration_since(started) >= ACCEPT_REPORT_INTERVAL;
+        if first || now.duration_since(self.last_report) >= ACCEPT_REPORT_INTERVAL {
+            self.last_report = now;
+            let message = format!(
+                "Failed to accept connection: {error}; port={port}, class={}, failures={}, suppressed={}, duration_ms={}, retry_ms={}",
+                Self::classify(error), self.total, self.suppressed,
+                now.duration_since(started).as_millis(), self.delay.as_millis(),
+            );
+            self.suppressed = 0;
+            Some(message)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+
+    // Uses native OS codes to distinguish per-process/system descriptor exhaustion
+    // (Unix EMFILE/ENFILE or Winsock WSAEMFILE=10024). Other accept failures still
+    // receive the same bounded backoff and reporting rather than spinning immediately.
+    fn classify(error: &std::io::Error) -> &'static str {
+        #[cfg(not(windows))]
+        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            return "descriptor_exhaustion";
+        }
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(10024) {
+            return "descriptor_exhaustion";
+        }
+        "other"
+    }
+
+    // Produces one recovery summary on the next successful accept, including any
+    // suppressed tail, then clears delay/counts/health for the following streak.
+    // This observes acceptance only; it does not claim that request forwarding succeeded.
+    fn recover(&mut self, port: u16) -> Option<String> {
+        let started = self.started?;
+        let message = format!(
+            "Proxy accept recovered: port={port}, failures={}, suppressed={}, duration_ms={}",
+            self.total,
+            self.suppressed,
+            started.elapsed().as_millis(),
+        );
+        *self = Self::new();
+        Some(message)
+    }
+}
 
 /// Type alias for the channel used to signal when the listener is ready.
 /// It sends a Result indicating proxy http listener starts successfully or an error message.
@@ -202,6 +300,19 @@ impl ProxyServer {
     }
 
     pub async fn start(&self) {
+        // All listeners clone the same process-wide semaphore, including old and new
+        // ports during handoff. A cached limit-query/capacity error is a startup failure,
+        // not permission to accept connections without resource accounting.
+        let budget = match &*connection_limits::CONNECTION_BUDGET {
+            Ok(budget) => budget.clone(),
+            Err(message) => {
+                logger::write_error(message.clone());
+                self.set_listener_status(ModuleState::STOPPED, message.clone())
+                    .await;
+                self.signal_listener_ready(Err(message.clone()));
+                return;
+            }
+        };
         let standalone = self.listener_ready.lock().unwrap().is_none();
         if standalone {
             if let Err(e) = self
@@ -259,9 +370,21 @@ impl ProxyServer {
         self.set_listener_status(ModuleState::RUNNING, message)
             .await;
         self.signal_listener_ready(Ok(()));
+        // Publish health only after RUNNING is established. This is diagnostic detail,
+        // separate from the readiness signal and the later provisioning commitment.
+        self.set_accept_health(false).await;
 
         let mut provisioned = false;
         let mut connection_tasks = JoinSet::new();
+        let mut accept_failures = AcceptFailures::new();
+        // Keep this future alive across select iterations: rebuilding it on every task
+        // completion would discard its admission waiter or idle reservation. It owns
+        // any pre-accept permit and waits for retry_at before attempting admission.
+        let mut next_accept = Box::pin(connection_limits::accept_with_budget(
+            &listener,
+            budget.clone(),
+            accept_failures.retry_at,
+        ));
         // We start a loop to continuously accept incoming connections
         loop {
             tokio::select! {
@@ -290,19 +413,42 @@ impl ProxyServer {
                     Self::log_connection_task_result(result);
                 }
 
-                result = listener.accept() => {
+                result = &mut next_accept => {
                     match result {
-                        Ok((stream, client_addr)) =>{
-                           self.handle_new_tcp_connection(stream, client_addr, &mut connection_tasks).await;
+                        Ok((stream, client_addr, lease)) =>{
+                           // Clear only the accept-failure streak; forwarding/authorization
+                           // remain the connection task's responsibility. The returned lease
+                           // is transferred with the stream, not released at successful accept.
+                           if let Some(message) = accept_failures.recover(self.port) {
+                               event_logger::write_event(LoggerLevel::Info, message, "accept_recovered", "proxy_server", logger::AGENT_LOGGER_KEY);
+                               self.set_accept_health(false).await;
+                           }
+                           self.handle_new_tcp_connection(stream, client_addr, lease, &mut connection_tasks).await;
                         },
                         Err(e) => {
-                            logger::write_error(format!("Failed to accept connection: {e}"));
+                            let was_degraded = accept_failures.degraded;
+                            if let Some(message) = accept_failures.record(&e, self.port) {
+                                logger::write_error(message);
+                            }
+                            if accept_failures.degraded && !was_degraded {
+                                // Publish once per transition; do not mark the listener STOPPED
+                                // or cause soft-audit fallback merely because accepts are failing.
+                                self.set_accept_health(true).await;
+                            }
                         }
                     }
+                    // A completed async future cannot be polled again. Rearm after BOTH
+                    // success and error, using either the reset or newly backed-off deadline.
+                    next_accept = Box::pin(connection_limits::accept_with_budget(
+                        &listener, budget.clone(), accept_failures.retry_at,
+                    ));
                 }
             }
         }
 
+        // Cancel pending admission/accept first, releasing any reservation and the borrow
+        // of listener. Then close the listening socket before draining accepted connections.
+        drop(next_accept);
         drop(listener);
         if let Err(e) = self
             .agent_status_shared_state
@@ -315,6 +461,18 @@ impl ProxyServer {
             logger::write_warning(format!("Failed to set listener state: {e}"));
         }
         Self::drain_connections(&mut connection_tasks, CONNECTION_DRAIN_TIMEOUT).await;
+    }
+
+    // Updates per-port diagnostic health without changing lifecycle state or fallback.
+    // The status actor ignores non-running/untracked entries; publication errors are logged.
+    async fn set_accept_health(&self, degraded: bool) {
+        if let Err(e) = self
+            .agent_status_shared_state
+            .set_accept_health(self.port, degraded)
+            .await
+        {
+            logger::write_warning(format!("Failed to set accept health: {e}"));
+        }
     }
 
     fn log_connection_task_result(result: std::result::Result<(), JoinError>) {
@@ -366,12 +524,23 @@ impl ProxyServer {
         }
     }
 
+    // Moves one admitted stream into the JoinSet so listener retirement can drain or abort it.
+    // The lease covers both proxy legs; each socket owner retains a clone until destruction,
+    // including an upstream driver whose cancellation has been requested but not yet polled.
     async fn handle_new_tcp_connection(
         &self,
         stream: TcpStream,
         client_addr: std::net::SocketAddr,
+        lease: Lease,
         connection_tasks: &mut JoinSet<()>,
     ) {
+        // Windows audit fallback needs the original socket identifier before wrapping.
+        #[cfg(windows)]
+        let raw_socket_id = Self::get_stream_raw_socket_id(&stream);
+        // Downstream reads/writes share activity with the upstream; false means writes on
+        // this leg deliver response data, not upload bytes that extend response-header waits.
+        let activity = Activity::new();
+        let stream = TrackedIo::new(stream, activity.clone(), Some(lease.clone()), false);
         let tcp_connection_id = match self
             .agent_status_shared_state
             .increase_tcp_connection_count()
@@ -383,6 +552,8 @@ impl ProxyServer {
                     LoggerLevel::Error,
                     format!("Failed to increase tcp connection count: {e}"),
                 );
+                // Returning drops the wrapped stream and local lease; no connection task
+                // or upstream socket has been created on this bookkeeping-failure path.
                 return;
             }
         };
@@ -395,22 +566,40 @@ impl ProxyServer {
         connection_tasks.spawn({
             let cloned_proxy_server = self.clone();
             async move {
-                // Get raw socket ID before any conversion (Windows only)
-                #[cfg(windows)]
-                let raw_socket_id = Self::get_stream_raw_socket_id(&stream);
-
-                // Set read timeout directly on the socket without conversion
-                Self::set_stream_read_time_out(&stream, &mut tcp_connection_logger);
-
-                let tcp_connection_context = TcpConnectionContext::new(
+                let mut tcp_connection_logger = tcp_connection_logger;
+                // Construct a lazy initialization future. Its timeout includes audit/identity
+                // work and upstream connect/handshake, not just the TCP connect syscall.
+                let initialization = TcpConnectionContext::new(
                     tcp_connection_id,
                     client_addr,
                     cloned_proxy_server.redirector_shared_state.clone(),
                     cloned_proxy_server.proxy_server_shared_state.clone(),
+                    activity.clone(),
+                    lease,
                     #[cfg(windows)]
                     raw_socket_id,
-                )
-                .await;
+                );
+                let tcp_connection_context = tokio::select! {
+                    biased;
+                    // Before HTTP serving starts there is nothing to drain: cancellation
+                    // wins a simultaneous initialization result and drops its pending work.
+                    _ = cloned_proxy_server.listener_cancellation_token.cancelled() => return,
+                    result = tokio::time::timeout(connection_limits::CONNECT_TIMEOUT, initialization) => {
+                        // This Result is from timeout(), not from constructing the context:
+                        // Ok can contain a context holding an internal upstream error, which
+                        // follows normal request handling. Err is only the elapsed deadline.
+                        match result {
+                            Ok(context) => context,
+                            Err(_) => {
+                                tcp_connection_logger.write(LoggerLevel::Warn, "Proxy connection initialization timed out".to_string());
+                                // Dropping initialization/stream closes owned resources;
+                                // any spawned upstream driver retains its socket-held lease
+                                // until its cancellation actually destroys that socket.
+                                return;
+                            }
+                        }
+                    }
+                };
 
                 let cloned_tcp_connection_context = tcp_connection_context.clone();
                 let listener_cancellation_token =
@@ -445,23 +634,26 @@ impl ProxyServer {
                     tower_service.call(req)
                 });
 
-                if let Err(e) =
-                    Self::serve_http_connection(stream, service, listener_cancellation_token).await
-                {
-                    tcp_connection_logger.write(
-                        LoggerLevel::Warn,
-                        format!("ProxyListener serve_connection error: {e}"),
-                    );
+                // Preserve the established connection during graceful listener retirement,
+                // subject to inactivity and the JoinSet's outer drain deadline.
+                if let Err(e) = Self::serve_http_connection(stream, service, listener_cancellation_token, activity).await {
+                    tcp_connection_logger.write(LoggerLevel::Warn, format!("ProxyListener serve_connection error: {e}"));
                 }
             }
         });
     }
 
-    async fn serve_http_connection<S, B>(
-        stream: TcpStream,
+    // Drives one HTTP/1 connection over a generic transport (TrackedIo in production).
+    // Header timing is per request; shared inactivity bounds stalls without imposing a
+    // total lifetime on progressing request uploads or streamed response downloads.
+    // Errors reach the caller's connection logger; exiting drops the service/context,
+    // which requests upstream-driver cancellation and eventually releases its lease.
+    async fn serve_http_connection<S, B, T>(
+        stream: T,
         service: S,
         listener_cancellation_token: CancellationToken,
-    ) -> std::result::Result<(), hyper::Error>
+        activity: Activity,
+    ) -> Result<()>
     where
         S: hyper::service::Service<Request<Incoming>, Response = Response<B>, Error = Error>
             + Send
@@ -470,22 +662,42 @@ impl ProxyServer {
         B: hyper::body::Body + Send + 'static,
         B::Data: Send,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let mut http = hyper::server::conn::http1::Builder::new();
+        // Hyper 1.4 header_read_timeout takes a per-header Duration;
+        // TokioTimer is required, otherwise Hyper panics. Expiration returns a Hyper error.
+        // Reference: locally installed hyper-1.4.1/src/server/conn/http1.rs.
+        http.timer(hyper_util::rt::TokioTimer::new())
+            .header_read_timeout(connection_limits::HEADER_TIMEOUT);
+        // Header reads include waiting for the next keep-alive request. Once its headers
+        // arrive, a large body is governed by progress/inactivity, not this header deadline.
         let connection = http
             .keep_alive(true)
             .serve_connection(TokioIo::new(stream), service);
         // Pin once so select! can poll the connection and graceful_shutdown can use the same future.
         tokio::pin!(connection);
+        let serve = async {
+            tokio::select! {
+                // Prefer a completed result over simultaneous retirement. Otherwise,
+                // graceful_shutdown prevents new requests while the current one finishes;
+                // drain_connections owns the separate deadline for forced task abortion.
+                biased;
+                result = connection.as_mut() => result,
+                _ = listener_cancellation_token.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            }
+        };
+        // This outer select is intentionally unbiased: it races normal/graceful serving
+        // with a shared inactivity watchdog that still applies during retirement.
+        // Activity on either socket refreshes it, allowing long progressing transfers;
+        // expiry returns an explicit IO timeout rather than treating a stall as success.
         tokio::select! {
-            // use `biased` select to prioritize the connection result over cancellation
-            // in case of cancellation and connection completion happen simultaneously
-            biased;
-            // connection completion result has higher priority than cancellation
-            result = connection.as_mut() => result,
-            _ = listener_cancellation_token.cancelled() => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
+            result = serve => result.map_err(|e| Error::Hyper(HyperErrorType::Custom("Serve proxy connection".to_string(), e))),
+            _ = activity.inactive(connection_limits::INACTIVITY_TIMEOUT) => {
+                Err(Error::Io("Proxy connection inactivity timeout".to_string(), std::io::ErrorKind::TimedOut.into()))
             }
         }
     }
@@ -494,21 +706,6 @@ impl ProxyServer {
     fn get_stream_raw_socket_id(stream: &TcpStream) -> usize {
         use std::os::windows::io::AsRawSocket;
         stream.as_raw_socket() as usize
-    }
-
-    // Set the read timeout for the stream
-    // Uses socket2::SockRef to set socket options directly on the tokio stream
-    // socket2 crate already used by tokio internally, so it won't cause extra dependency
-    fn set_stream_read_time_out(stream: &TcpStream, connection_logger: &mut ConnectionLogger) {
-        use socket2::SockRef;
-
-        let sock_ref = SockRef::from(stream);
-        if let Err(e) = sock_ref.set_read_timeout(Some(std::time::Duration::from_secs(10))) {
-            connection_logger.write(
-                LoggerLevel::Warn,
-                format!("Failed to set read timeout: {e}"),
-            );
-        }
     }
 
     async fn handle_new_http_request(
@@ -1370,6 +1567,233 @@ impl ProxyServer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
+    #[tokio::test]
+    // Exercises real EMFILE in a disposable copy of this test binary, not the parent.
+    // The parent checks one classified failure report and a later recovery event; the
+    // child verifies that releasing descriptors permits an actual HTTP response again.
+    async fn descriptor_exhaustion_is_bounded_and_recovers_in_child_process() {
+        const CHILD: &str = "GPA_DESCRIPTOR_EXHAUSTION_CHILD";
+        // The marker prevents recursively launching children. Captured streams also keep
+        // this fault injection's expected errors separate from the parent test logger.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "proxy::proxy_server::tests::descriptor_exhaustion_is_bounded_and_recovers_in_child_process", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "child stdout: {}\nchild stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                errors.matches("Failed to accept connection:").count(),
+                1,
+                "{errors}"
+            );
+            assert!(errors.contains("class=descriptor_exhaustion"), "{errors}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Proxy accept recovered"));
+            return;
+        }
+        // Recovery uses Info severity, so explicitly enable it for the parent's stdout check.
+        proxy_agent_shared::logger::logger_manager::set_system_logger(
+            proxy_agent_shared::logger::LoggerLevel::Info,
+            "",
+            "",
+        );
+        // Only this disposable child changes its soft descriptor limit. getrlimit and
+        // setrlimit return 0 on success, -1/errno on failure; the hard limit is preserved.
+        // No service or parent-process limit is modified.
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: successful getrlimit initialized limit.
+        let mut limit = unsafe { limit.assume_init() };
+        limit.rlim_cur = limit.rlim_max.min(256);
+        assert!(limit.rlim_cur >= 130, "child needs descriptor headroom");
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let state = shared_state::SharedState::start_all();
+        let cancellation = CancellationToken::new();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (server, _) =
+            super::ProxyServer::new_managed(port, &state, cancellation.clone(), Some(ready_tx));
+        let server_task = tokio::spawn(async move { server.start().await });
+        ready_rx.await.unwrap().unwrap();
+        // Allocate the client socket before exhausting descriptors: connect can then
+        // queue a connection while the listener cannot allocate its accepted socket.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let mut files = Vec::new();
+        loop {
+            match std::fs::File::open("/dev/null") {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                    break;
+                }
+            }
+        }
+        let mut peer = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        // At least three accept attempts fit this window, but only the first is logged.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        // Free capacity without restarting the listener, challenging retry recovery and
+        // subsequent cancellation/join cleanup rather than only testing a restart.
+        drop(files);
+        peer.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 "));
+        cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    // A client sends fewer bytes than Content-Length promises, then stops. Virtual time
+    // must reach the inactivity limit, serving must fail, the socket lease must return,
+    // and the peer must observe closure instead of an indefinitely pending connection.
+    async fn stalled_request_body_closes_socket_and_releases_capacity() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+        let activity = super::Activity::new();
+        let stream = super::TrackedIo::new(stream, activity.clone(), Some(lease), false);
+        peer.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nx")
+            .await
+            .unwrap();
+        let service =
+            hyper::service::service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
+                request.into_body().collect().await.map_err(|e| {
+                    crate::common::error::Error::Hyper(
+                        proxy_agent_shared::error::HyperErrorType::ReceiveBody(e.to_string()),
+                    )
+                })?;
+                Ok::<_, crate::common::error::Error>(hyper::Response::new(
+                    http_body_util::Full::new(hyper::body::Bytes::new()),
+                ))
+            });
+        let started = tokio::time::Instant::now();
+        let _error = super::ProxyServer::serve_http_connection(
+            stream,
+            service,
+            CancellationToken::new(),
+            activity,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            started.elapsed(),
+            super::connection_limits::INACTIVITY_TIMEOUT
+        );
+        assert_eq!(budget.available_permits(), 1);
+        let mut remaining = Vec::new();
+        peer.read_to_end(&mut remaining).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    // Incomplete headers must fail on Hyper's async header deadline, not the longer
+    // inactivity watchdog. The assertion allows two milliseconds for timer-wheel rounding.
+    async fn partial_http_headers_have_an_async_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        peer.write_all(b"GET / HTTP/1.1\r\nHost:").await.unwrap();
+        let service = hyper::service::service_fn(|_| async {
+            Ok::<_, crate::common::error::Error>(hyper::Response::new(http_body_util::Full::new(
+                hyper::body::Bytes::new(),
+            )))
+        });
+        let started = tokio::time::Instant::now();
+        let error = super::ProxyServer::serve_http_connection(
+            stream,
+            service,
+            CancellationToken::new(),
+            super::Activity::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("header from client timeout"),
+            "{error}"
+        );
+        let elapsed = started.elapsed();
+        assert!(elapsed >= super::connection_limits::HEADER_TIMEOUT);
+        assert!(elapsed <= super::connection_limits::HEADER_TIMEOUT + Duration::from_millis(2));
+    }
+
+    #[tokio::test]
+    // Checks first/periodic reports, suppressed-tail accounting, the retry cap, and reset
+    // after recovery. Adjusted timestamps model a long streak without a 30-second sleep;
+    // this helper test does not execute listener scheduling or a real descriptor failure.
+    async fn accept_failures_back_off_summarize_and_recover() {
+        let mut failures = super::AcceptFailures::new();
+        let error = std::io::Error::from_raw_os_error(24);
+        #[cfg(not(windows))]
+        assert_eq!(
+            super::AcceptFailures::classify(&error),
+            "descriptor_exhaustion"
+        );
+        assert!(failures
+            .record(&error, 80)
+            .unwrap()
+            .contains("suppressed=0"));
+        assert_eq!(failures.delay, Duration::from_millis(100));
+        for _ in 0..10 {
+            assert!(failures.record(&error, 80).is_none());
+        }
+        assert_eq!(failures.delay, Duration::from_secs(5));
+        failures.started = Some(tokio::time::Instant::now() - Duration::from_secs(31));
+        failures.last_report = tokio::time::Instant::now() - Duration::from_secs(31);
+        let summary = failures.record(&error, 80).unwrap();
+        assert!(summary.contains("suppressed=10"));
+        assert!(failures.degraded);
+        assert!(failures.record(&error, 80).is_none());
+        let recovery = failures.recover(80).unwrap();
+        assert!(recovery.contains("failures=13"));
+        assert!(recovery.contains("suppressed=1"));
+        assert!(!failures.degraded);
+        assert!(failures.recover(80).is_none());
+        assert_eq!(failures.delay, Duration::ZERO);
+    }
+
+    #[tokio::test]
+    // An already-cancelled token must win over the retry sleep. This is a focused select
+    // check, not proof of cancellation during a live listener's pending accept/backoff.
+    async fn accept_backoff_is_cancellable() {
+        let token = CancellationToken::new();
+        let mut failures = super::AcceptFailures::new();
+        failures.retry_at = tokio::time::Instant::now() + Duration::from_secs(5);
+        token.cancel();
+        tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::select! {
+                _ = token.cancelled() => {},
+                _ = tokio::time::sleep_until(failures.retry_at) => panic!("backoff was not cancelled"),
+            }
+        }).await.unwrap();
+    }
+
     use crate::common::logger;
     use crate::proxy::proxy_server;
     use crate::shared_state;
@@ -1712,6 +2136,7 @@ mod tests {
                         stream,
                         service,
                         connection_cancellation,
+                        super::Activity::new(),
                     )
                     .await
                     .unwrap();

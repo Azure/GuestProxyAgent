@@ -37,6 +37,17 @@ and user mode; their binary layout is part of the interface, not incidental deta
 
 ## Contracts to inspect before refactoring
 
+- [Connection limits](../proxy_agent/src/proxy/connection_limits.rs) share a
+  process-wide admission budget across listener runtimes. Capacity is reserved
+  before accept and remains charged until both proxy sockets are destroyed.
+  Async deadlines bound initialization, HTTP headers, and inactivity, not total
+  transfer lifetime. See [operational details](../doc/TelemetryEventFlow.md#connection-resource-protection).
+  Listener `states.acceptHealth` is diagnostic only: degradation must not alter
+  the coordinator's lifecycle state or enable soft-audit fallback.
+  This resource-protection description covers the working-tree implementation
+  based on the registry evidence revision; it is not evidence that the new
+  module already exists in that baseline commit.
+
 - Runtime selection, listener health, desired local port, and provisioning
   notification are distinct states. Preserve startup, cancellation, same-port
   handoff, and failure sequencing rather than collapsing them into one flag.
