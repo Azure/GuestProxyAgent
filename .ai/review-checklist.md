@@ -30,6 +30,20 @@ it does not configure branch protection or authorize automated approval.
   the [PR template](../.github/pull_request_template.md). Replace placeholders;
   justify Not applicable instead of leaving empty sections.
 - [ ] Explain before/after behavior, implementation, risk, and preserved contracts.
+- [ ] For every new or materially changed external call, inspect the
+  `external-contract` matrix: versioned authoritative source and exact section;
+  inputs; terminal/continuation statuses; resource ownership and drain/close/free
+  order; application-error cleanup; error precedence; and retry/concurrency
+  behavior. A binding, symbol name, or memory-free guard alone does not verify
+  continuation or session cleanup.
+- [ ] Apply the matrix to changes around an unchanged external invocation,
+  including mapping, validation, retry, continuation, cleanup, and error
+  handling. Treat retained continuation/session/handle/transaction state and
+  native-owned resources as material unless an authorized human records a
+  narrow exemption.
+- [ ] Treat an unverified material R2/R3 continuation/session/native-lifecycle
+  contract as a blocking completeness gap requiring the relevant human decision;
+  do not normalize it as a merely informational uncertainty.
 - [ ] Map each acceptance criterion to implementation and executed test evidence,
   or mark the evidence gap explicitly.
 - [ ] Record exact commands, commit, OS/architecture, results, and artifact links.
@@ -40,6 +54,10 @@ it does not configure branch protection or authorize automated approval.
   implementing affected trust boundaries, state transitions, compatibility, and
   recovery. Bind line references to the assessed snapshot; disclose additional
   required inspection scope beyond the top three.
+- [ ] Require an application-error-after-continuation test for stateful/native
+  external calls and assert all later completion/cleanup calls and the selected
+  precedence. Inspect terminal mapper errors, later native failure, mid-page
+  failure, and resume no-progress cases; record real-API versus mock limits.
 - [ ] Account for OP01-OP12 with applicability, expected behavior, actual evidence,
   and gaps; Unknown is not Not applicable. Link missing applicable validation to
   adversarial cases or human decisions.

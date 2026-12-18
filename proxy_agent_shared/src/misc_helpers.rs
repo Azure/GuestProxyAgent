@@ -197,11 +197,7 @@ pub fn try_create_folder(dir: &Path) -> Result<()> {
                 fs::create_dir_all(dir)?; // Recursively create a directory and all of its parent components if they are missing
             }
         }
-        Err(error) => panic!(
-            "Problem check the directory '{}' exists: {:?}",
-            dir.display(),
-            error
-        ),
+        Err(error) => return Err(error.into()),
     };
 
     Ok(())
@@ -735,6 +731,20 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn try_create_folder_returns_metadata_errors() {
+        let invalid_path = env::temp_dir().join("gpa-invalid\0");
+        let expected = invalid_path.try_exists().unwrap_err();
+        let error = super::try_create_folder(&invalid_path).unwrap_err();
+        match error {
+            super::Error::Io(actual) => {
+                assert_eq!(expected.kind(), actual.kind());
+                assert_eq!(expected.raw_os_error(), actual.raw_os_error());
+            }
+            other => panic!("Expected an I/O error, got {other:?}"),
+        }
+    }
 
     #[derive(Serialize, Deserialize)]
     struct TestStruct {

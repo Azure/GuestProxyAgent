@@ -1,5 +1,6 @@
 // Copyright (c) Microsoft Corporation
 // SPDX-License-Identifier: MIT
+// cspell:ignore APPPOOL PCWSTR lmapibuf securitybaseapi lmaccess WORKGROUPS
 
 use crate::common::{
     error::{Error, WindowsApiErrorType},
@@ -16,11 +17,14 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, // ntdll.dll
     PROCESSINFOCLASS,
 };
-use windows_sys::Win32::Foundation::{LUID, NTSTATUS, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_MORE_DATA, ERROR_NO_SUCH_DOMAIN, LUID, NTSTATUS, PSID, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::Authentication::Identity;
 use windows_sys::Win32::Security::Authentication::Identity::{
     LSA_UNICODE_STRING, SECURITY_LOGON_SESSION_DATA,
 };
+use windows_sys::Win32::Security::{EqualSid, IsValidSid};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetModuleBaseNameW,   // kernel32.dll
     K32GetModuleFileNameExW, // kernel32.dll
@@ -33,6 +37,11 @@ struct LocalgroupUsersInfo0 {
     pub lgrui0_name: windows_sys::core::PWSTR,
 }
 
+#[repr(C)]
+struct LocalgroupMembersInfo0 {
+    pub sid: PSID,
+}
+
 struct LsaBuffer(*mut c_void);
 
 impl Drop for LsaBuffer {
@@ -43,12 +52,17 @@ impl Drop for LsaBuffer {
     }
 }
 
-struct NetApiBuffer(*mut c_void);
+struct NetApiBuffer(*mut c_void, NetApiBufferFree);
 
 impl Drop for NetApiBuffer {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            _ = net_api_buffer_free(self.0);
+            // NetApiBufferFree releases a NetAPI allocation; zero means success.
+            // Nonzero status is logged. Reference: local Windows SDK lmapibuf.h.
+            let status = unsafe { (self.1)(self.0) };
+            if status != 0 {
+                logger::write_warning(format!("NetApiBufferFree failed ({status})"));
+            }
         }
     }
 }
@@ -77,6 +91,27 @@ type NetUserGetLocalGroups = unsafe extern "system" fn(
 ) -> u32;
 
 type NetApiBufferFree = unsafe extern "system" fn(buffer: *mut c_void) -> u32;
+
+type NetLocalGroupEnum = unsafe extern "system" fn(
+    servername: windows_sys::core::PCWSTR,
+    level: u32,
+    bufptr: *mut *mut u8,
+    prefmaxlen: u32,
+    entriesread: *mut u32,
+    totalentries: *mut u32,
+    resume_handle: *mut usize,
+) -> u32;
+
+type NetLocalGroupGetMembers = unsafe extern "system" fn(
+    servername: windows_sys::core::PCWSTR,
+    groupname: windows_sys::core::PCWSTR,
+    level: u32,
+    bufptr: *mut *mut u8,
+    prefmaxlen: u32,
+    entriesread: *mut u32,
+    totalentries: *mut u32,
+    resume_handle: *mut usize,
+) -> u32;
 
 #[allow(clippy::too_many_arguments)]
 fn net_user_get_local_groups(
@@ -108,15 +143,185 @@ fn net_user_get_local_groups(
     }
 }
 
-fn net_api_buffer_free(buffer: *mut c_void) -> Result<u32> {
+fn load_net_api_buffer_free() -> Result<NetApiBufferFree> {
     unsafe {
         let fun_name = "NetApiBufferFree\0";
         let net_api_buffer_free: Symbol<NetApiBufferFree> =
             NETAPI32_DLL
                 .get(fun_name.as_bytes())
                 .map_err(|e| Error::WindowsApi(WindowsApiErrorType::LoadNetApiBufferFree(e)))?;
-        let status = net_api_buffer_free(buffer);
-        Ok(status)
+        Ok(*net_api_buffer_free)
+    }
+}
+
+/// Determines if the given domain is one of the well-known SID namespaces that require group lookup.
+fn uses_sid_group_lookup(domain: &str) -> bool {
+    ["NT AUTHORITY", "NT SERVICE", "IIS APPPOOL"]
+        .iter()
+        .any(|namespace| domain.eq_ignore_ascii_case(namespace))
+}
+
+fn should_fallback_to_sid_group_lookup(domain: &str, user_name: &str, status: u32) -> bool {
+    status == ERROR_NO_SUCH_DOMAIN
+        && domain.eq_ignore_ascii_case("WORKGROUP")
+        && user_name.ends_with('$')
+}
+
+// The provider must return NetAPI-owned pages of T, with valid pointers in each
+// entry until that page is freed. The mapper must return owned values only.
+unsafe fn collect_net_api_pages<T, R>(
+    operation: &str,
+    fetch: impl FnMut(*mut *mut T, *mut u32, *mut usize) -> u32,
+    map: impl FnMut(&T) -> Result<Option<R>>,
+) -> Result<Vec<R>> {
+    let free = load_net_api_buffer_free()?;
+    collect_net_api_pages_with_free(operation, free, fetch, map)
+}
+
+unsafe fn collect_net_api_pages_with_free<T, R>(
+    operation: &str,
+    free: NetApiBufferFree,
+    mut fetch: impl FnMut(*mut *mut T, *mut u32, *mut usize) -> u32,
+    mut map: impl FnMut(&T) -> Result<Option<R>>,
+) -> Result<Vec<R>> {
+    let mut resume = 0;
+    let mut result = Vec::new();
+    // NetAPI enumeration with ERROR_MORE_DATA must be continued to completion;
+    // leaving it open can retain the underlying RPC enumeration state.
+    // https://learn.microsoft.com/windows/win32/api/lmaccess/nf-lmaccess-netlocalgroupgetmembers
+    let mut mapping_error = None;
+    loop {
+        let previous_resume = resume;
+        let mut buffer = null_mut();
+        let mut count = 0;
+        let status = fetch(&mut buffer, &mut count, &mut resume);
+        let _buffer = NetApiBuffer(buffer.cast(), free);
+        if status != 0 && status != ERROR_MORE_DATA {
+            return Err(Error::Io(
+                operation.to_string(),
+                std::io::Error::from_raw_os_error(status as i32),
+            ));
+        }
+        if count != 0 {
+            if buffer.is_null() {
+                return Err(Error::Invalid(format!("{operation} returned a null page")));
+            }
+            if mapping_error.is_none() {
+                for entry in std::slice::from_raw_parts(buffer, count as usize) {
+                    match map(entry) {
+                        Ok(Some(value)) => result.push(value),
+                        Ok(None) => {}
+                        Err(error) => {
+                            mapping_error = Some(error);
+                            result.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if status == 0 {
+            return match mapping_error {
+                Some(error) => Err(error),
+                None => Ok(result),
+            };
+        }
+        if resume == previous_resume {
+            return Err(Error::Invalid(format!(
+                "{operation} returned more data without advancing the resume handle"
+            )));
+        }
+    }
+}
+
+fn validate_sid(sid: PSID) -> Result<()> {
+    // IsValidSid takes a readable SID, returns nonzero if valid, zero otherwise.
+    // Null is rejected before the call. Reference: local Windows SDK securitybaseapi.h.
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(Error::Invalid("local group lookup SID".to_string()));
+    }
+    Ok(())
+}
+
+fn local_group_member_matches(member: &LocalgroupMembersInfo0, sid: PSID) -> Result<Option<()>> {
+    validate_sid(member.sid)?;
+    // EqualSid compares validated SIDs by value: nonzero means equal, zero unequal.
+    // Reference: local Windows SDK securitybaseapi.h; no last-error result is used.
+    Ok((unsafe { EqualSid(member.sid, sid) } != 0).then_some(()))
+}
+
+fn get_local_groups_by_sid(sid: PSID) -> Result<Vec<String>> {
+    validate_sid(sid)?;
+    unsafe {
+        // Library::get resolves NUL-terminated export names; missing symbols
+        // propagate as LoadNetApiFunction. The static library outlives each call.
+        let enumerate: Symbol<NetLocalGroupEnum> =
+            NETAPI32_DLL.get(b"NetLocalGroupEnum\0").map_err(|e| {
+                Error::WindowsApi(WindowsApiErrorType::LoadNetApiFunction(
+                    "NetLocalGroupEnum",
+                    e,
+                ))
+            })?;
+        let members: Symbol<NetLocalGroupGetMembers> = NETAPI32_DLL
+            .get(b"NetLocalGroupGetMembers\0")
+            .map_err(|e| {
+                Error::WindowsApi(WindowsApiErrorType::LoadNetApiFunction(
+                    "NetLocalGroupGetMembers",
+                    e,
+                ))
+            })?;
+        let groups = collect_net_api_pages(
+            "NetLocalGroupEnum",
+            |buffer: *mut *mut LocalgroupUsersInfo0, count, resume| {
+                let mut total = 0;
+                // NetLocalGroupEnum: null server is local, level 0 returns names.
+                // Length is bytes; 0 completes, ERROR_MORE_DATA resumes; other
+                // statuses propagate. Reference: local Windows SDK lmaccess.h.
+                enumerate(
+                    std::ptr::null(),
+                    0,
+                    buffer.cast(),
+                    MAX_PREFERRED_LENGTH,
+                    count,
+                    &mut total,
+                    resume,
+                )
+            },
+            |group| {
+                if group.lgrui0_name.is_null() {
+                    return Err(Error::Invalid("local group name pointer".to_string()));
+                }
+                Ok(Some(from_pwstr(group.lgrui0_name)))
+            },
+        )?;
+        let mut result = Vec::new();
+        for group in groups {
+            let name = to_pwstr(&group);
+            let matches = collect_net_api_pages(
+                "NetLocalGroupGetMembers",
+                |buffer: *mut *mut LocalgroupMembersInfo0, count, resume| {
+                    let mut total = 0;
+                    // NetLocalGroupGetMembers: local server, level 0 returns SIDs.
+                    // Name is NUL-terminated UTF-16; byte length and status handling
+                    // match NetLocalGroupEnum. Reference: local SDK lmaccess.h.
+                    members(
+                        std::ptr::null(),
+                        name.as_ptr(),
+                        0,
+                        buffer.cast(),
+                        MAX_PREFERRED_LENGTH,
+                        count,
+                        &mut total,
+                        resume,
+                    )
+                },
+                |member| local_group_member_matches(member, sid),
+            )?;
+            if !matches.is_empty() {
+                result.push(group);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -177,23 +382,45 @@ pub fn get_user(logon_id: u64) -> Result<(String, Vec<String>)> {
         // return OK with UNDEFINED user name and empty groups
         return Ok((super::UNDEFINED.to_string(), Vec::new()));
     }
-    let mut domain_user_name = user_name.clone();
-    if session_data.LogonDomain.Length != 0 {
-        domain_user_name = format!(
-            "{}\\{}",
-            from_unicode_string(&session_data.LogonDomain),
-            domain_user_name
-        );
+    let domain = from_unicode_string(&session_data.LogonDomain);
+    let user_groups = if uses_sid_group_lookup(&domain) {
+        get_local_groups_by_sid(session_data.Sid)?
+    } else {
+        let domain_user_name = if domain.is_empty() {
+            user_name.clone()
+        } else {
+            format!("{domain}\\{user_name}")
+        };
+        let (status, groups) = get_local_groups_by_name(&domain_user_name)?;
+        if status == 0 {
+            groups
+        } else if should_fallback_to_sid_group_lookup(&domain, &user_name, status) {
+            get_local_groups_by_sid(session_data.Sid)?
+        } else {
+            let e = std::io::Error::from_raw_os_error(status as i32);
+            logger::write_warning(format!(
+                "NetUserGetLocalGroups '{domain_user_name}' failed ({status}) with os error: {e}"
+            ));
+            groups
+        }
+    };
+
+    // update user name if it's a built-in user
+    if BUILTIN_USERS.contains_key(&logon_id) {
+        user_name = BUILTIN_USERS[&logon_id].to_string();
     }
 
-    // call NetUserGetLocalGroups to get local user group names
-    let mut user_groups = Vec::new();
+    Ok((user_name, user_groups))
+}
+
+fn get_local_groups_by_name(domain_user_name: &str) -> Result<(u32, Vec<String>)> {
+    let free = load_net_api_buffer_free()?;
     let mut group_count = 0;
     let mut total_group_count = 0;
     let mut group_info = null_mut();
     let status = net_user_get_local_groups(
         null_mut(),
-        to_pwstr(domain_user_name.as_str()).as_mut_ptr(),
+        to_pwstr(domain_user_name).as_mut_ptr(),
         0,
         LG_INCLUDE_INDIRECT,
         &mut group_info,
@@ -201,8 +428,9 @@ pub fn get_user(logon_id: u64) -> Result<(String, Vec<String>)> {
         &mut group_count,
         &mut total_group_count,
     )?;
-    let _group_info_buffer = NetApiBuffer(group_info.cast());
-    if status == 0 {
+    let _group_info_buffer = NetApiBuffer(group_info.cast(), free);
+    let mut user_groups = Vec::new();
+    if status == 0 && group_count != 0 {
         let group_info = unsafe {
             std::slice::from_raw_parts(
                 group_info as *const u8 as *const LocalgroupUsersInfo0,
@@ -213,55 +441,29 @@ pub fn get_user(logon_id: u64) -> Result<(String, Vec<String>)> {
             let group_name = from_pwstr(group.lgrui0_name);
             user_groups.push(group_name);
         }
-    } else {
-        let e = std::io::Error::from_raw_os_error(status as i32);
-        logger::write_warning(format!(
-            "NetUserGetLocalGroups '{domain_user_name}' failed ({status}) with os error: {e}"
-        ));
     }
 
-    // update user name if it's a built-in user
-    if BUILTIN_USERS.contains_key(&logon_id) {
-        user_name = BUILTIN_USERS[&logon_id].to_string();
-    }
-
-    Ok((user_name, user_groups))
+    Ok((status, user_groups))
 }
 
 fn from_unicode_string(unicode_string: &LSA_UNICODE_STRING) -> String {
-    let mut v = vec![0u16; unicode_string.Length as usize];
-    unsafe {
-        std::ptr::copy_nonoverlapping(
+    if unicode_string.Length == 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(unsafe {
+        std::slice::from_raw_parts(
             unicode_string.Buffer,
-            v.as_mut_ptr(),
-            unicode_string.Length as usize,
-        );
-    }
-
-    let mut rstr = String::new();
-    for val in v.iter() {
-        let c: u8 = (*val & 0xFF) as u8;
-        if c == 0 {
-            break;
-        }
-        rstr.push(c as char);
-    }
-
-    rstr
+            unicode_string.Length as usize / std::mem::size_of::<u16>(),
+        )
+    })
 }
 
 fn from_pwstr(wide_string: *mut u16) -> String {
-    let mut rstr = String::new();
-    let mut i = 0;
-    loop {
-        let c: u8 = unsafe { (*wide_string.offset(i) & 0xFF) as u8 };
-        if c == 0 {
-            break;
-        }
-        rstr.push(c as char);
-        i += 1;
+    let mut len = 0;
+    while unsafe { *wide_string.add(len) } != 0 {
+        len += 1;
     }
-    rstr
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide_string, len) })
 }
 
 fn to_pwstr(s: &str) -> Vec<u16> {
@@ -402,9 +604,582 @@ pub fn get_process_full_name(handler: isize) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::mem::MaybeUninit;
     use windows_sys::Win32::Foundation::LUID;
     use windows_sys::Win32::Security::Authentication::Identity;
+    use windows_sys::Win32::Security::{SID, SID_IDENTIFIER_AUTHORITY};
+
+    #[derive(Default)]
+    struct NetApiPageTracker {
+        active: bool,
+        next_generation: usize,
+        outstanding: HashMap<usize, usize>,
+        releases: HashMap<usize, u32>,
+        release_statuses: HashMap<usize, u32>,
+        violations: Vec<String>,
+    }
+
+    thread_local! {
+        static NET_API_PAGE_TRACKER: RefCell<NetApiPageTracker> =
+            RefCell::new(NetApiPageTracker::default());
+    }
+
+    struct NetApiPageTrackerFixture;
+
+    impl NetApiPageTrackerFixture {
+        fn start() -> Self {
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                *tracker.borrow_mut() = NetApiPageTracker::default();
+                tracker.borrow_mut().active = true;
+            });
+            Self
+        }
+
+        fn assert_released_exactly_once(&self, expected_allocations: usize) {
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                let tracker = tracker.borrow();
+                assert!(tracker.active);
+                assert!(
+                    tracker.outstanding.is_empty(),
+                    "outstanding NetAPI pages: {:?}",
+                    tracker.outstanding
+                );
+                assert!(
+                    tracker.violations.is_empty(),
+                    "NetAPI release violations: {:?}",
+                    tracker.violations
+                );
+                assert_eq!(tracker.releases.len(), expected_allocations);
+                assert!(
+                    tracker.releases.values().all(|count| *count == 1),
+                    "release counts: {:?}",
+                    tracker.releases
+                );
+                assert_eq!(tracker.release_statuses.len(), expected_allocations);
+                assert!(
+                    tracker.release_statuses.values().all(|status| *status == 0),
+                    "NetApiBufferFree statuses: {:?}",
+                    tracker.release_statuses
+                );
+                assert_eq!(tracker.next_generation, expected_allocations);
+            });
+        }
+    }
+
+    impl Drop for NetApiPageTrackerFixture {
+        fn drop(&mut self) {
+            let outstanding = NET_API_PAGE_TRACKER.with(|tracker| {
+                tracker
+                    .borrow_mut()
+                    .outstanding
+                    .drain()
+                    .map(|(pointer, _)| pointer)
+                    .collect::<Vec<_>>()
+            });
+            let free = load_net_api_buffer_free();
+            if let Ok(free) = free {
+                for pointer in outstanding {
+                    unsafe {
+                        free(pointer as *mut c_void);
+                    }
+                }
+            }
+            NET_API_PAGE_TRACKER.with(|tracker| {
+                *tracker.borrow_mut() = NetApiPageTracker::default();
+            });
+        }
+    }
+
+    unsafe extern "system" fn counting_net_api_buffer_free(buffer: *mut c_void) -> u32 {
+        let pointer = buffer as usize;
+        let generation = NET_API_PAGE_TRACKER.with(|tracker| {
+            let mut tracker = tracker.borrow_mut();
+            if let Some(generation) = tracker.outstanding.remove(&pointer) {
+                *tracker.releases.entry(generation).or_default() += 1;
+                Some(generation)
+            } else {
+                tracker
+                    .violations
+                    .push(format!("unexpected release for NetAPI page {pointer:#x}"));
+                None
+            }
+        });
+        if generation.is_none() {
+            return 1;
+        }
+        let free = load_net_api_buffer_free();
+        let status = match free {
+            Ok(free) => free(buffer),
+            Err(_) => 1,
+        };
+        NET_API_PAGE_TRACKER.with(|tracker| {
+            if let Some(generation) = generation {
+                tracker
+                    .borrow_mut()
+                    .release_statuses
+                    .insert(generation, status);
+            }
+        });
+        status
+    }
+
+    fn sid_groups_test_sid(rid: u32) -> SID {
+        SID {
+            Revision: 1,
+            SubAuthorityCount: 1,
+            IdentifierAuthority: SID_IDENTIFIER_AUTHORITY {
+                Value: [0, 0, 0, 0, 0, 5],
+            },
+            SubAuthority: [rid],
+        }
+    }
+
+    unsafe fn sid_groups_test_page<T: Copy>(values: &[T]) -> *mut T {
+        type Allocate = unsafe extern "system" fn(u32, *mut *mut c_void) -> u32;
+        // Library::get requires the exact NUL-terminated export; test setup
+        // fails on missing symbols rather than substituting another allocator.
+        let allocate: Symbol<Allocate> = NETAPI32_DLL.get(b"NetApiBufferAllocate\0").unwrap();
+        let mut buffer = null_mut();
+        // NetApiBufferAllocate takes bytes and returns zero plus a buffer on
+        // success. Allocation errors fail the test; pages use NetApiBufferFree.
+        // Reference: local Windows SDK lmapibuf.h.
+        assert_eq!(
+            allocate(std::mem::size_of_val(values) as u32, &mut buffer),
+            0
+        );
+        NET_API_PAGE_TRACKER.with(|tracker| {
+            let mut tracker = tracker.borrow_mut();
+            if !tracker.active {
+                return;
+            }
+            let generation = tracker.next_generation;
+            assert!(
+                tracker
+                    .outstanding
+                    .insert(buffer as usize, generation)
+                    .is_none(),
+                "allocator reused an outstanding NetAPI page"
+            );
+            tracker.next_generation += 1;
+        });
+        std::ptr::copy_nonoverlapping(values.as_ptr(), buffer.cast(), values.len());
+        buffer.cast()
+    }
+
+    #[test]
+    fn sid_groups_namespace_routing() {
+        for domain in [
+            "NT AUTHORITY",
+            "nt authority",
+            "NT Service",
+            "IIS APPPOOL",
+            "iis apppool",
+        ] {
+            assert!(uses_sid_group_lookup(domain), "{domain}");
+        }
+        for domain in [
+            "",
+            "EXAMPLE",
+            "COMPUTER",
+            "NT SERVICE OTHER",
+            "NT SERVICE ",
+            " NT SERVICE",
+            "IIS APPPOOL\\DefaultAppPool",
+            "NT SERVICE\u{100}",
+        ] {
+            assert!(!uses_sid_group_lookup(domain), "{domain}");
+        }
+    }
+
+    #[test]
+    fn sid_groups_workgroup_machine_account_fallback_routing() {
+        for (domain, user) in [
+            ("WORKGROUP", "gb0000004$"),
+            ("workgroup", "gb0000000$"),
+            ("WorkGroup", "machine$"),
+        ] {
+            assert!(should_fallback_to_sid_group_lookup(
+                domain,
+                user,
+                ERROR_NO_SUCH_DOMAIN
+            ));
+        }
+        for (domain, user, status) in [
+            ("WORKGROUPS", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            (" WORKGROUP", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP ", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb0000004", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "$gb0000004", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb$0000004", ERROR_NO_SUCH_DOMAIN),
+            ("EXAMPLE", "gb0000004$", ERROR_NO_SUCH_DOMAIN),
+            ("WORKGROUP", "gb0000004$", 0),
+            ("WORKGROUP", "gb0000004$", 5),
+            ("WORKGROUP", "gb0000004$", ERROR_MORE_DATA),
+        ] {
+            assert!(!should_fallback_to_sid_group_lookup(domain, user, status));
+        }
+    }
+
+    #[test]
+    fn sid_groups_utf16_names_and_counted_domain() {
+        let expected = "NT SERVICE\u{100}\u{1f600}";
+        let mut wide: Vec<u16> = expected.encode_utf16().collect();
+        let counted = LSA_UNICODE_STRING {
+            Length: (wide.len() * 2) as u16,
+            MaximumLength: (wide.len() * 2) as u16,
+            Buffer: wide.as_mut_ptr(),
+        };
+        assert_eq!(from_unicode_string(&counted), expected);
+        assert!(!uses_sid_group_lookup(&from_unicode_string(&counted)));
+        assert!(from_unicode_string(&LSA_UNICODE_STRING {
+            Length: 0,
+            MaximumLength: 0,
+            Buffer: null_mut(),
+        })
+        .is_empty());
+        wide.push(0);
+        assert_eq!(from_pwstr(wide.as_mut_ptr()), expected);
+    }
+
+    #[test]
+    fn sid_groups_compare_sid_values_and_reject_invalid_sids() {
+        let mut target = sid_groups_test_sid(19);
+        let mut equal = sid_groups_test_sid(19);
+        let mut different = sid_groups_test_sid(20);
+        let sid = (&mut target as *mut SID).cast();
+        let member = LocalgroupMembersInfo0 {
+            sid: (&mut equal as *mut SID).cast(),
+        };
+        assert_ne!(member.sid, sid);
+        assert_eq!(local_group_member_matches(&member, sid).unwrap(), Some(()));
+        assert_eq!(
+            local_group_member_matches(
+                &LocalgroupMembersInfo0 {
+                    sid: (&mut different as *mut SID).cast(),
+                },
+                sid
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            local_group_member_matches(&LocalgroupMembersInfo0 { sid: null_mut() }, sid).is_err()
+        );
+        assert!(get_local_groups_by_sid(null_mut()).is_err());
+        target.Revision = 0;
+        assert!(get_local_groups_by_sid((&mut target as *mut SID).cast()).is_err());
+    }
+
+    #[test]
+    fn sid_groups_pagination_owns_names_and_preserves_resume_width() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let mut first = to_pwstr("First\u{7528}\u{6237}");
+        let mut second = to_pwstr("Second");
+        let mut calls = 0;
+        let groups = unsafe {
+            collect_net_api_pages_with_free(
+                "test enumeration",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut *mut u16, count, resume| {
+                    let name = match calls {
+                        0 => {
+                            assert_eq!(*resume, 0);
+                            *resume = usize::MAX - 1;
+                            first.as_mut_ptr()
+                        }
+                        1 => {
+                            assert_eq!(*resume, usize::MAX - 1);
+                            second.as_mut_ptr()
+                        }
+                        _ => panic!("unexpected page"),
+                    };
+                    *buffer = sid_groups_test_page(&[name]);
+                    *count = 1;
+                    calls += 1;
+                    if calls == 1 {
+                        ERROR_MORE_DATA
+                    } else {
+                        0
+                    }
+                },
+                |name| Ok(Some(from_pwstr(*name))),
+            )
+            .unwrap()
+        };
+        first.fill(0);
+        second.fill(0);
+        assert_eq!(calls, 2);
+        assert_eq!(groups, ["First\u{7528}\u{6237}", "Second"]);
+        deallocation.assert_released_exactly_once(2);
+    }
+
+    #[test]
+    fn sid_groups_pagination_discards_results_on_later_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let mut calls = 0;
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages_with_free(
+                "test members",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut u32, count, resume| {
+                    *buffer = sid_groups_test_page(&[19]);
+                    *count = 1;
+                    calls += 1;
+                    if calls == 1 {
+                        *resume = 1;
+                        ERROR_MORE_DATA
+                    } else {
+                        5 // ERROR_ACCESS_DENIED, even after a matching first page
+                    }
+                },
+                |rid| Ok((*rid == 19).then_some(())),
+            )
+        };
+        assert_eq!(calls, 2);
+        deallocation.assert_released_exactly_once(2);
+        match result {
+            Err(Error::Io(operation, error)) => {
+                assert_eq!(operation, "test members");
+                assert_eq!(error.raw_os_error(), Some(5));
+            }
+            other => panic!("expected enumeration error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_drains_after_mapping_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let mut calls = 0;
+        let mut map_calls = 0;
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages_with_free(
+                "test members",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut u32, count, resume| {
+                    calls += 1;
+                    match calls {
+                        1 => {
+                            *buffer = sid_groups_test_page(&[1, 2]);
+                            *count = 2;
+                            *resume = 11;
+                            ERROR_MORE_DATA
+                        }
+                        2 => {
+                            *buffer = sid_groups_test_page(&[3]);
+                            *count = 1;
+                            assert_eq!(*resume, 11);
+                            *resume = 27;
+                            ERROR_MORE_DATA
+                        }
+                        3 => {
+                            *buffer = sid_groups_test_page(&[4]);
+                            *count = 1;
+                            assert_eq!(*resume, 27);
+                            0
+                        }
+                        _ => panic!("enumeration was not drained exactly once"),
+                    }
+                },
+                |value: &u32| {
+                    map_calls += 1;
+                    if *value == 1 {
+                        Ok(Some(()))
+                    } else {
+                        Err(Error::Invalid(
+                            "injected SID validation failure".to_string(),
+                        ))
+                    }
+                },
+            )
+        };
+        assert_eq!(calls, 3);
+        assert_eq!(map_calls, 2);
+        deallocation.assert_released_exactly_once(3);
+        match result {
+            Err(Error::Invalid(message)) => {
+                assert_eq!(message, "injected SID validation failure");
+            }
+            other => panic!("expected mapping error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_native_error_overrides_mapping_error() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let mut calls = 0;
+        let mut map_calls = 0;
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages_with_free(
+                "test members",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut u32, count, resume| {
+                    calls += 1;
+                    if calls == 1 {
+                        *buffer = sid_groups_test_page(&[1]);
+                        *count = 1;
+                        *resume = 1;
+                        ERROR_MORE_DATA
+                    } else {
+                        *buffer = sid_groups_test_page(&[2]);
+                        *count = 1;
+                        5
+                    }
+                },
+                |_: &u32| {
+                    map_calls += 1;
+                    Err(Error::Invalid(
+                        "injected SID validation failure".to_string(),
+                    ))
+                },
+            )
+        };
+        assert_eq!(calls, 2);
+        assert_eq!(map_calls, 1);
+        deallocation.assert_released_exactly_once(2);
+        match result {
+            Err(Error::Io(operation, error)) => {
+                assert_eq!(operation, "test members");
+                assert_eq!(error.raw_os_error(), Some(5));
+            }
+            other => panic!("expected native continuation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_terminal_mapping_error_frees_page() {
+        let deallocation = NetApiPageTrackerFixture::start();
+        let result: Result<Vec<()>> = unsafe {
+            collect_net_api_pages_with_free(
+                "test members",
+                counting_net_api_buffer_free,
+                |buffer: *mut *mut u32, count, _| {
+                    *buffer = sid_groups_test_page(&[1]);
+                    *count = 1;
+                    0
+                },
+                |_| {
+                    Err(Error::Invalid(
+                        "injected terminal mapping failure".to_string(),
+                    ))
+                },
+            )
+        };
+        deallocation.assert_released_exactly_once(1);
+        match result {
+            Err(Error::Invalid(message)) => {
+                assert_eq!(message, "injected terminal mapping failure");
+            }
+            other => panic!("expected terminal mapping error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sid_groups_pagination_empty_invalid_and_mapping_error() {
+        unsafe {
+            let empty =
+                collect_net_api_pages::<u32, u32>("empty", |_, _, _| 0, |value| Ok(Some(*value)))
+                    .unwrap();
+            assert!(empty.is_empty());
+            assert!(collect_net_api_pages::<u32, u32>(
+                "null page",
+                |_, count, _| {
+                    *count = 1;
+                    0
+                },
+                |value| Ok(Some(*value)),
+            )
+            .is_err());
+            assert!(collect_net_api_pages::<u32, u32>(
+                "no progress",
+                |_, _, _| ERROR_MORE_DATA,
+                |value| Ok(Some(*value)),
+            )
+            .is_err());
+            assert!(collect_net_api_pages::<u32, u32>(
+                "mapping error",
+                |buffer, count, _| {
+                    *buffer = sid_groups_test_page(&[1]);
+                    *count = 1;
+                    0
+                },
+                |_| Err(Error::Invalid("injected mapping failure".to_string())),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn sid_groups_local_enumeration_read_only() {
+        unsafe {
+            // Resolve exact exports; missing symbols fail setup. Reference:
+            // cached libloading bindings and local Windows SDK lmaccess.h.
+            let enumerate: Symbol<NetLocalGroupEnum> =
+                NETAPI32_DLL.get(b"NetLocalGroupEnum\0").unwrap();
+            let members: Symbol<NetLocalGroupGetMembers> =
+                NETAPI32_DLL.get(b"NetLocalGroupGetMembers\0").unwrap();
+            let groups = collect_net_api_pages(
+                "test local groups",
+                |buffer: *mut *mut LocalgroupUsersInfo0, count, resume| {
+                    let mut total = 0;
+                    // Same local level-0 enumeration contract as production:
+                    // byte length, zero completion, ERROR_MORE_DATA pagination.
+                    enumerate(
+                        std::ptr::null(),
+                        0,
+                        buffer.cast(),
+                        MAX_PREFERRED_LENGTH,
+                        count,
+                        &mut total,
+                        resume,
+                    )
+                },
+                |group| Ok(Some(from_pwstr(group.lgrui0_name))),
+            )
+            .unwrap();
+            let mut verified = false;
+            for group in groups {
+                let name = to_pwstr(&group);
+                collect_net_api_pages(
+                    "test local group members",
+                    |buffer: *mut *mut LocalgroupMembersInfo0, count, resume| {
+                        let mut total = 0;
+                        // Local level-0 SIDs, name in UTF-16, byte length;
+                        // non-success statuses fail the test via the collector.
+                        members(
+                            std::ptr::null(),
+                            name.as_ptr(),
+                            0,
+                            buffer.cast(),
+                            MAX_PREFERRED_LENGTH,
+                            count,
+                            &mut total,
+                            resume,
+                        )
+                    },
+                    |member| {
+                        if !verified {
+                            let actual = get_local_groups_by_sid(member.sid)?;
+                            assert!(actual.contains(&group));
+                            verified = true;
+                        }
+                        Ok(None::<()>)
+                    },
+                )
+                .unwrap();
+                if verified {
+                    break;
+                }
+            }
+            assert!(
+                verified,
+                "test requires an existing direct local-group member"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn get_user_test() {

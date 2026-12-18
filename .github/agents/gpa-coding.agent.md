@@ -21,18 +21,44 @@ the [independent agent workflow](../../.ai/agent-workflow.md).
    Before editing, request GPA Guardian `plan` review with a baseline snapshot,
    planned files/increments, invariants, validation, and explicit unknowns.
 3. Use existing helpers, platform boundaries, errors, and logging. Add focused
-   regression tests and update directly related documentation. For every newly
-   added external API or dependency call, add a concise comment adjacent to the
-   call that identifies the API, the relevant input parameter semantics or units,
-   the expected return/success value, and the errors, exceptions, or other
-   non-success outcomes the code handles or propagates. Include an authoritative
-   public documentation URL at the applicable version when it is already
-   available; do not invent a link or retrieve external content without approval.
-   Record an unavailable or unverified reference explicitly, and never include
-   private endpoints, credentials, tokens, or other sensitive values. Test
-   meaningful error handling added for the call, while preserving existing
-   error-type and logging conventions. Keep comments focused on the external
-   contract and non-obvious constraints rather than restating self-evident code.
+   regression tests and update directly related documentation. For every new or
+   materially changed external API, dependency call, or FFI boundary, build an
+   `external-contract` matrix before implementation. Record the API symbol and
+   version, caller inputs and preconditions, every terminal and continuation
+   status used by the code, owned resources, required drain/close/free ordering,
+   application-error cleanup, error-precedence rule, retry/concurrency semantics,
+   authoritative source location, and source verification date or snapshot.
+   Scope includes changes to validation, mapping, retry, continuation, cleanup,
+   or error handling around an otherwise unchanged call. Treat as material any
+   call that creates continuation/session/handle/transaction state, owns a
+   native resource, or relies on completion ordering; an exemption requires an
+   explicit relevant human domain decision.
+   Read the supplied or repository-local authoritative contract, including
+   remarks and error sections, before implementing. Do not infer lifecycle
+   semantics from bindings, return types, names, examples, or memory cleanup
+   alone. Do not retrieve external content without approval.
+
+   If a material R2/R3 lifecycle contract is not verifiable, stop before changing
+   that call, record the exact question in the plan packet, and request the
+   relevant human domain decision. An unverified continuation, session, handle,
+   transaction, or native-resource contract is a blocking gap, not an assumption
+   to carry through final review.
+
+   Add a concise comment adjacent to the call for non-obvious lifecycle
+   constraints: parameter semantics or units, expected terminal/continuation
+   outcomes, required cleanup/drain ordering, and errors the code handles or
+   propagates. Include an authoritative public documentation URL at the
+   applicable version when verified; never invent a link or include private
+   endpoints, credentials, tokens, or sensitive values.
+
+   Tests must distinguish successful termination from continuation states. For
+   a call whose result must be completed, drained, closed, or freed, inject an
+   application-side validation/mapping error after the continuation state and
+   assert every required native completion call, cleanup operation, and the
+   selected error precedence. Also cover terminal application errors and later
+   native cleanup/continuation failures. Preserve existing error-type and
+   logging conventions; a source comment or successful final-page case alone is
+   not cleanup evidence.
 4. Run the smallest faithful checks described by
    [testing requirements](../../.ai/testing-requirements.md). Full build/VM
    commands can install tools, modify services, or create cloud resources;

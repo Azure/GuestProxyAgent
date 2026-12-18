@@ -330,6 +330,7 @@ impl BpfObject {
         )
         .map_err(|e| {
             Error::Bpf(BpfErrorType::MapLookupElem(
+                map_name.to_string(),
                 peer.to_string(),
                 format!("Error: {e}"),
             ))
@@ -337,6 +338,7 @@ impl BpfObject {
 
         if result != 0 {
             return Err(Error::Bpf(BpfErrorType::MapLookupElem(
+                map_name.to_string(),
                 peer.to_string(),
                 format!("Result: {result}"),
             )));
@@ -397,7 +399,7 @@ impl BpfObject {
         dest_ipv4  - destination ipv4 address.
         dest_port  - destination port.
     Return Value:
-        On failure appropriate RESULT is returned.
+        Removing a missing policy succeeds. Other failures return an appropriate RESULT.
      */
     pub fn remove_policy_elem_bpf_map(&self, dest_ipv4: u32, dest_port: u16) -> Result<()> {
         let map_name = POLICY_MAP_NAME;
@@ -405,15 +407,26 @@ impl BpfObject {
 
         let key = destination_entry_t::from_ipv4(dest_ipv4, dest_port);
         let result =
-            bpf_map_delete_elem(map_fd, &key as *const destination_entry_t as *const c_void)
-                .map_err(|e| {
-                    Error::Bpf(BpfErrorType::MapDeleteElem(
-                        format!("dest_ipv4: {dest_ipv4}, dest_port: {dest_port}"),
-                        format!("Error: {e}"),
-                    ))
-                })?;
-        if result != 0 {
+            bpf_map_delete_elem(map_fd, &key as *const destination_entry_t as *const c_void);
+        Self::check_policy_map_delete_result(result, dest_ipv4, dest_port)
+    }
+
+    fn check_policy_map_delete_result(
+        result: Result<i32>,
+        dest_ipv4: u32,
+        dest_port: u16,
+    ) -> Result<()> {
+        let result = result.map_err(|e| {
+            Error::Bpf(BpfErrorType::MapDeleteElem(
+                POLICY_MAP_NAME.to_string(),
+                format!("dest_ipv4: {dest_ipv4}, dest_port: {dest_port}"),
+                format!("Error: {e}"),
+            ))
+        })?;
+        // eBPF-for-Windows returns negative errno values; an absent policy is already disabled.
+        if result != 0 && result != -libc::ENOENT {
             return Err(Error::Bpf(BpfErrorType::MapDeleteElem(
+                POLICY_MAP_NAME.to_string(),
                 format!("dest_ipv4: {dest_ipv4}, dest_port: {dest_port}"),
                 format!("Result: {result}"),
             )));
@@ -429,6 +442,7 @@ impl BpfObject {
         let key = AuditKeyEntry::from_peer(peer, key_size)?;
         let result = bpf_map_delete_elem(map_fd, key.value_pointer()).map_err(|e| {
             Error::Bpf(BpfErrorType::MapDeleteElem(
+                audit_map_name.to_string(),
                 peer.to_string(),
                 format!("Error: {e}"),
             ))
@@ -436,6 +450,7 @@ impl BpfObject {
 
         if result != 0 {
             return Err(Error::Bpf(BpfErrorType::MapDeleteElem(
+                audit_map_name.to_string(),
                 peer.to_string(),
                 format!("Result: {result}"),
             )));
@@ -547,12 +562,58 @@ impl BpfObject {
             )));
         }
 
-        let map_fd = bpf_map__fd(bpf_map)
-            .map_err(|e| Error::Bpf(BpfErrorType::MapFileDescriptor(e.to_string())))?;
+        let map_fd = bpf_map__fd(bpf_map).map_err(|e| {
+            Error::Bpf(BpfErrorType::MapFileDescriptor(
+                map_name.to_string(),
+                e.to_string(),
+            ))
+        })?;
         Ok((
             map_fd,
             bpf_map_key_size(bpf_map),
             bpf_map_value_size(bpf_map),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_map_delete_accepts_success_and_repeated_absence() {
+        for result in [0, -libc::ENOENT, -libc::ENOENT] {
+            assert!(BpfObject::check_policy_map_delete_result(Ok(result), 123, 80).is_ok());
+        }
+    }
+
+    #[test]
+    fn policy_map_delete_preserves_other_native_errors() {
+        for result in [-libc::EPERM, -libc::EBADF, -libc::EINVAL, libc::ENOENT] {
+            let error = BpfObject::check_policy_map_delete_result(Ok(result), 123, 80).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Failed to delete element 'dest_ipv4: 123, dest_port: 80' in BPF map 'policy_map'. Result: {result}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn policy_map_delete_preserves_api_errors() {
+        for error in [
+            Error::Bpf(BpfErrorType::GetBpfApi),
+            Error::Invalid("Result: -2".to_string()),
+        ] {
+            let detail = error.to_string();
+            let error = BpfObject::check_policy_map_delete_result(Err(error), 123, 80).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Failed to delete element 'dest_ipv4: 123, dest_port: 80' in BPF map 'policy_map'. Error: {detail}"
+                )
+            );
+        }
     }
 }

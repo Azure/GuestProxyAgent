@@ -2342,8 +2342,7 @@ mod tests {
             .await
         {
             Ok(_) => {
-                assert!(
-                    false,
+                panic!(
                     "Expected error when calling /gpa-aggregated-status endpoint without authentication"
                 );
             }
@@ -2379,13 +2378,13 @@ mod tests {
         );
 
         // verify the connection is closed
-        response.headers().get("connection").map(|v| {
+        if let Some(v) = response.headers().get("connection") {
             assert_eq!(
                 v.to_str().unwrap(),
                 "close",
                 "response.headers.connection must be close."
             );
-        });
+        }
         assert!(
             sender.is_closed(),
             "sender must be closed after the request."
