@@ -73,6 +73,25 @@ the [independent agent workflow](../../.ai/agent-workflow.md).
 5. Follow [continuous review](../../.ai/continuous-review.md): request required
    increment reviews, implement appropriate independently designed adversarial
    tests, and record actual results. Do not confuse a proposal with execution.
+6. Maintain the [current Kusto query catalog](../../doc/KustoQueries.md)
+   in the same change as important runtime, failure/recovery, resource/lifecycle,
+   authorization/fallback, or telemetry changes. Add a change-coverage entry
+   linking the affected source and relevant query IDs; add or update queries
+   with their purpose, producer/version contract, fields, scope, expected
+   interpretation, limitations, and honest validation status. Existing query
+   coverage may be reused, but the new change still needs a coverage entry.
+   If no usable telemetry exists, record the missing signal and operational
+   impact explicitly and request owner direction for instrumentation/follow-up;
+   do not invent a query, approval, or passing Kusto result. Explain a reasoned
+   Not applicable assessment for changes with no operational telemetry impact.
+   Keep one current catalog; do not create or rename per-release/future copies.
+   Each Git release tag preserves only the catalog committed at its target
+   commit. Keep the event-to-Kusto-table mapping and query adapters consistent;
+   distinguish owner-supplied destinations from verified backend field schemas.
+   Do not infer executable telemetry versions from Git tags or invent available
+   counters. Catalog maintenance does not authorize creating/moving tags,
+   publishing, deployment/CI changes, or backend access. These instructions are
+   not a deterministic enforcement gate.
 
 ## Mandatory independent handoff
 

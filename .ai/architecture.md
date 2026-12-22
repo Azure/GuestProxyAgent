@@ -37,6 +37,27 @@ and user mode; their binary layout is part of the interface, not incidental deta
 
 ## Contracts to inspect before refactoring
 
+- [Connection limits](../proxy_agent/src/proxy/connection_limits.rs) share a
+  process-wide admission budget across listener runtimes. After accept, capacity
+  is acquired without waiting, before identity resolution or upstream creation,
+  and remains charged until both proxy sockets are destroyed. Overload closes
+  the accepted socket immediately instead of retaining audit-bearing clients
+  in an admission queue. Each accepting listener may briefly use one reserved
+  descriptor for rejection. Kernel backlog/LRU audit loss under bursts remains
+  possible; this is not an unlimited audit-retention guarantee.
+  Async deadlines bound initialization, HTTP headers, and inactivity, not total
+  transfer lifetime. See [operational details](../doc/TelemetryEventFlow.md#connection-resource-protection).
+  Cache-miss user lookup runs in at most eight queued/executing blocking jobs
+  on the service runtime, not a retiring listener runtime. Native jobs retain
+  slots after caller timeout; stuck native calls can still delay service shutdown.
+  Already accepted initialization may finish during retirement within its
+  10-second bound and the outer 30-second connection drain.
+  Listener `states.acceptHealth` is diagnostic only: degradation must not alter
+  the coordinator's lifecycle state or enable soft-audit fallback.
+  This resource-protection description covers the working-tree implementation
+  based on the registry evidence revision; it is not evidence that the new
+  module already exists in that baseline commit.
+
 - Runtime selection, listener health, desired local port, and provisioning
   notification are distinct states. Preserve startup, cancellation, same-port
   handoff, and failure sequencing rather than collapsing them into one flag.
