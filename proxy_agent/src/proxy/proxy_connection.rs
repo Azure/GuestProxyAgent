@@ -51,7 +51,7 @@ impl Client {
         mut log_fun: impl FnMut(String) + Send + 'static,
     ) -> Result<Self> {
         // TcpStream::connect takes a host/port, returns an owned socket or IO error.
-        // Caller bounds this initialization with CONNECT_TIMEOUT and listener cancellation.
+        // Caller bounds this initialization with CONNECT_TIMEOUT and the outer drain deadline.
         let stream = tokio::net::TcpStream::connect((host, port))
             .await
             .map_err(|e| Error::Io("Connect to proxy upstream".to_string(), e))?;
@@ -67,7 +67,7 @@ impl Client {
         })?;
         let driver = tokio::spawn(async move {
             if let Err(e) = connection.await {
-                log_fun(format!("Proxy upstream connection failed: {e}"));
+                log_fun(format!("Proxy upstream connection failed: {e:?}"));
             }
         });
         Ok(Self {
@@ -622,7 +622,8 @@ mod tests {
             .unwrap();
         let response = client.send_request(request).await.unwrap();
         let started = tokio::time::Instant::now();
-        assert!(response.into_body().collect().await.is_err());
+        let error = response.into_body().collect().await.unwrap_err();
+        assert!(format!("{error:?}").contains("Proxy socket inactivity timeout"));
         assert_eq!(started.elapsed(), INACTIVITY_TIMEOUT);
         assert_eq!(budget.available_permits(), 1);
         drop(client);

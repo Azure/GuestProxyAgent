@@ -1,6 +1,6 @@
 # GPA Kusto queries
 
-<!-- cspell:ignore countif sumif -->
+<!-- cspell:ignore countif sumif todatetime toint tolong isnotempty -->
 
 ## Catalog maintenance
 
@@ -12,7 +12,8 @@ catalog from the matching tag when investigating an older build.
 
 - Set `TargetAgentVersion` below to the three-part GPA version prefix
   for the version family being investigated.
-- Source baseline inspected: `38a386d18aa7fdf5f59de6552d54923f7479a9bf`.
+- Source baseline inspected: `13f985f5655d8b1d66c8568c9b46d9da887e29a0`;
+  entries also describe the associated source changes in this revision.
 - Validation: source-checked templates; **not executed against Kusto**.
   Destination table names below are user-provided; backend field mappings,
   scope, and query cost still require operator validation.
@@ -24,6 +25,7 @@ catalog from the matching tag when investigating an older build.
 | Bound descriptor consumption and recover from accept failures without changing authorization/fallback | Q02-Q08 | Implemented at the source baseline; not evidence of deployment |
 | Establish agent-version observation and general diagnostic baselines | Q00, Q01, Q05, Q10 | Existing telemetry contracts; validate backend field mapping |
 | Investigate Linux process memory alongside connection pressure | Q09 | Existing TRACE signal; normally unavailable in Kusto with shipped Info event filtering |
+| Reject overloaded connections promptly; keep blocking identity work off listener runtimes; preserve draining initialization, vectored I/O, and nested timeout causes | Q06, Q11 | Q11 reports rejected-admission deltas; no dedicated identity-worker gauge or event exists |
 | Live active TCP/socket counts and admission utilization | G1-G3 below | Not implemented; no working query exists yet |
 
 ## Telemetry events and Kusto tables
@@ -357,6 +359,10 @@ context and error paths:
 [upstream client](../proxy_agent/src/proxy/proxy_connection.rs), and
 [transport](../proxy_agent/src/proxy/connection_limits.rs).
 Logger-to-telemetry filtering can hide categories.
+Connection-error logs preserve nested Hyper I/O causes using Debug formatting.
+An upstream body error does not necessarily fail the upstream driver future;
+downstream connection-error diagnostics can carry its cause instead. This query
+does not establish that every body timeout produced a delivered event.
 
 ### Q07 - Configured process connection budget
 
@@ -451,15 +457,57 @@ workloads, logging configuration and rollout populations before making a
 regression claim. Raw messages are deliberately not projected. Generic log
 filtering and delivery loss still apply.
 
+### Q11 - Connection admission rejections
+
+**Purpose:** Detect capacity saturation that closes new downstream sockets before
+identity lookup or upstream creation. This distinguishes working accepts with an
+exhausted connection budget from Q02's OS accept errors.
+**Use:** parameters + generic-log adapter.
+
+```kusto
+TargetLogs
+| where Text contains "Proxy connection admission rejected:"
+| extend ListenerPort = toint(extract(@"port=(\d+)", 1, Text)),
+    RejectedDelta = tolong(extract(@"rejected=(\d+)", 1, Text))
+| summarize SummaryRows = count(), SumRejected = sum(RejectedDelta),
+    InvalidDeltaRows = countif(isnull(RejectedDelta))
+    by ServiceVersion, VM, ProcessId, ListenerPort, bin(EventTime, 1h)
+| extend ReportedRejected = iff(InvalidDeltaRows == 0, SumRejected, long(null))
+| project EventTime, VM, ProcessId, ServiceVersion, ListenerPort,
+    SummaryRows, ReportedRejected, InvalidDeltaRows
+| order by EventTime desc
+| take 200
+```
+
+**Interpretation/limits:** The emitted count is a **delta**, including the current
+rejection and earlier unreported rejections, not a cumulative snapshot or active
+connection count. Sum each delivered summary once. The first rejection reports
+immediately; later summaries are at most once per 30 seconds across successful
+admissions, plus an optional retirement-tail flush. A quiet tail waits for another
+rejection or retirement; crash, filtering, telemetry loss, or duplicate delivery
+can omit or duplicate counts. Parse overflow or malformed deltas produce a null total
+and a nonzero invalid count, not a zero-rejection claim. Bins reflect summary
+emission, not the individual rejection times.
+
+Clients observe closure/reset, not an HTTP overload response. Rejection does not
+set accept health to degraded or change authorization/fallback. There is no
+admission waiting queue; each accepting listener may briefly use one reserved
+descriptor to reject. The existing bounded audit LRU can still lose unconsumed
+records under kernel-backlog bursts/rejected-record churn. This query cannot
+prove audit retention, active utilization, or identity-worker availability.
+Source: [admission](../proxy_agent/src/proxy/connection_limits.rs) and
+[bounded summaries](../proxy_agent/src/proxy/proxy_server.rs).
+
 ## Known gaps and operational cautions
 
 | Gap | Current state / required follow-up |
 |---|---|
 | G1 Active TCP connections per listener/process | Not exported. The internal cumulative TCP ID counter and Q08 are not active gauges. Add lifecycle-correct instrumentation and a query under a separately approved implementation. |
-| G2 Admission utilization/pending waits | Not exported. Budget minus available permits would include idle pre-accept reservations and cleanup-held leases; it is not an exact active-connection count. Track these concepts separately. |
+| G2 Admission utilization | Not exported. Budget minus available permits includes initializing/draining connections and cleanup-held leases; it is not an exact active-connection count. There is no admission capacity-wait queue. Track these concepts separately. |
 | G3 Upstream socket count / total process descriptors | Not exported. A connection budget covers proxy socket ownership, not all process descriptors. |
 | G4 Dedicated accept-degraded transition | Not emitted. Q03 is a candidate query; Q05 samples periodic status and can miss brief episodes. |
 | G5 Backend validation | Table destinations are user-provided; backend field mappings, fleet inventory, deployed binary versions, and Kusto execution remain unverified. Operator validation is required. |
+| G6 Identity lookup capacity and residual audit loss | No worker-utilization, stuck-lookup, or audit-eviction signal is exported. Q06 can observe initialization deadlines but cannot prove their cause. Eight stuck native jobs can block cache misses and service shutdown; the alert-only queue can grow while waiting. Q11 does not prove audit availability under kernel/backlog churn. |
 
 Generic errors pass through
 [configured telemetry filtering](../proxy_agent/src/common/logger.rs);

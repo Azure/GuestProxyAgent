@@ -204,10 +204,24 @@ across all listener runtimes in the process:
   limits.
 - One permit covers the downstream socket and its upstream socket. The permit
   remains held by socket owners, including an upstream driver being cancelled.
-  An idle pre-accept reservation is released after 100 ms so overlapping
-  listeners can share the last permit. There is one admission waiter per listener
-  and no additional user-space connection queue; the OS listen backlog still
-  applies.
+  Admission is checked without waiting immediately after accept, before creating
+  a connection task, resolving identity, or opening an upstream socket. A full
+  budget closes the accepted socket instead of waiting for capacity: redirected
+  clients must not sit in an admission queue while their audit records are
+  evicted. The client observes closure/reset rather than an HTTP overload response.
+  There is no user-space admission queue or idle capacity reservation; the OS
+  listen backlog still applies. Each accepting listener may briefly hold one
+  extra downstream descriptor, charged to reserved headroom, for this decision.
+  Rejected records are left in the existing bounded kernel LRU maps (Linux 200,
+  Windows 1000 entries), avoiding a blocking cleanup queue or late deletion after
+  peer-key reuse. A kernel backlog burst or rejected-record churn can still evict
+  an unconsumed accepted record; prompt rejection is not absolute audit retention.
+- `Proxy connection admission rejected` warnings report rejection-count deltas,
+  with listener port and reason. The first is immediate; subsequent summaries
+  are at most once per 30 seconds, even across intervening successful admissions.
+  Listener retirement flushes a final unreported tail. A quiet tail otherwise
+  waits for the next rejection. Overload does not set accept health to degraded:
+  socket acceptance itself is working. See [Q11](KustoQueries.md#q11---connection-admission-rejections).
 - The Linux calculation allocates 128 descriptors for control-plane work,
   listeners, runtime infrastructure, logging, and telemetry. This is a budget,
   not a guarantee against unrelated descriptor leaks or more than 128 other
@@ -215,8 +229,24 @@ across all listener runtimes in the process:
 
 The [connection context](../proxy_agent/src/proxy/proxy_connection.rs) owns its
 upstream HTTP driver; destroying the context aborts that driver. Initialization,
-including identity lookup and upstream connect/handshake, has a cancellation-aware
-10-second deadline. Hyper enforces a 10-second HTTP header-read deadline, which
+including identity lookup and upstream connect/handshake, has an async 10-second
+deadline. Accepted initialization is not immediately cancelled during listener
+retirement: it may finish and process an already queued first request, subject
+to the outer 30-second drain deadline.
+
+Cache-miss identity resolution uses at most eight queued/executing blocking jobs
+process-wide, submitted to the service runtime so stuck NSS/platform lookups do
+not block async listener workers or listener-runtime destruction. The async
+caller retains its socket and lease; timing out drops them without waiting for
+native lookup completion. A started native lookup is not interruptible and keeps
+its worker slot until return. All eight stuck jobs can prevent further cache-miss
+resolution indefinitely and delay service-runtime shutdown. The existing
+unbounded alert-only event channel can also accumulate while its claims consumer
+waits for lookup capacity. These are residual operational limits, not claims of
+bounded service shutdown or process-wide memory. Existing cache TTL and
+identity-failure authorization behavior remain unchanged.
+
+Hyper enforces a 10-second HTTP header-read deadline, which
 also bounds idle time while waiting for the next request headers.
 
 After request-body exhaustion (including terminal trailers), upstream response headers have a 30-second

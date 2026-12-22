@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
 /// Hyper's request-header deadline, including idle waits for the next request headers.
@@ -91,36 +91,41 @@ fn connection_capacity() -> Result<usize, String> {
     }
 }
 
-/// Waits until `retry_at`, then reserves capacity before accepting a downstream socket.
+/// Explicitly distinguishes admission from an accepted socket already closed for overload.
+pub(super) enum Admission {
+    /// Capacity is held before creating a task, resolving identity, or opening an upstream.
+    Admitted(TcpStream, std::net::SocketAddr, Lease),
+    /// No capacity was available; no task, identity lookup, or upstream was created.
+    Rejected,
+}
+
+/// Waits until `retry_at`, then accepts and immediately admits or closes the socket.
 ///
-/// Returns the accepted stream, its peer address, and the shared lease for both proxy legs.
-/// An idle reservation expires after 100 ms so another listener can acquire the last permit;
-/// this bounds reservation time, not the total wait for admission or an incoming connection.
-/// Semaphore closure and accept errors propagate as IO errors, releasing the reservation.
+/// Waiting for capacity before accept can retain clients whose Linux audit records live
+/// in a 200-entry LRU map. Reject overload instead: there is no user-space admission queue.
+/// Each overlapping listener can briefly hold one extra downstream socket from reserved
+/// headroom. It is closed before returning Rejected, without spawning asynchronous cleanup.
+/// Rejected audit records remain in the bounded kernel LRU; kernel backlog bursts can still
+/// evict unconsumed records. No late peer-key deletion can affect a reused client tuple.
 ///
-/// The caller retains this future across unrelated select wakeups to preserve its waiter.
-/// Dropping it cancels sleep/admission/accept and releases any unreturned permit; listener
-/// cancellation is selected by the caller rather than handled by a separate token here.
+/// The caller retains this future across unrelated select wakeups to preserve retry_at.
+/// Dropping it cancels sleep/accept; semaphore closure and accept errors propagate.
 pub(super) async fn accept_with_budget(
     listener: &TcpListener,
     budget: Arc<Semaphore>,
     retry_at: Instant,
-) -> io::Result<(TcpStream, std::net::SocketAddr, Lease)> {
+) -> io::Result<Admission> {
     tokio::time::sleep_until(retry_at).await;
-    loop {
-        // acquire_owned reserves one connection before accept; closure is an error.
-        // At most one waiter per listener is kept by the caller across select wakeups.
-        let permit = budget
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(io::Error::other)?;
-        // Idle listeners must not monopolize the last permit during a port handoff.
-        // Tokio accept is cancellation-safe; expiration releases the reservation.
-        match tokio::time::timeout(Duration::from_millis(100), listener.accept()).await {
-            Ok(result) => return result.map(|(stream, peer)| (stream, peer, Arc::new(permit))),
-            Err(_) => drop(permit),
+    let (stream, peer) = listener.accept().await?;
+    // Tokio 1.43 try_acquire_owned never queues: Ok owns a permit, NoPermits rejects
+    // overload, and Closed propagates as an IO error. Local source: sync/semaphore.rs.
+    match budget.try_acquire_owned() {
+        Ok(permit) => Ok(Admission::Admitted(stream, peer, Arc::new(permit))),
+        Err(TryAcquireError::NoPermits) => {
+            drop(stream);
+            Ok(Admission::Rejected)
         }
+        Err(error) => Err(io::Error::other(error)),
     }
 }
 
@@ -272,15 +277,51 @@ impl<T> TrackedIo<T> {
     /// progress is processed first. This does not impose a deadline on flush or shutdown.
     fn poll_idle_error(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
         let deadline = self.activity.progress.lock().unwrap().last_io + INACTIVITY_TIMEOUT;
-        self.idle_timer.as_mut().reset(deadline);
-        if self.idle_timer.as_mut().poll(cx).is_ready() {
-            Poll::Ready(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Proxy socket inactivity timeout",
-            ))
-        } else {
-            Poll::Pending
+        self.poll_idle_deadline(cx, deadline)
+    }
+
+    /// Confirms expiry against shared progress after polling the timer: the other socket
+    /// may have advanced the deadline since the caller took its initial snapshot.
+    fn poll_idle_deadline(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut deadline: Instant,
+    ) -> Poll<io::Error> {
+        loop {
+            self.idle_timer.as_mut().reset(deadline);
+            if self.idle_timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let progress = self.activity.progress.lock().unwrap();
+            deadline = progress.last_io + INACTIVITY_TIMEOUT;
+            // Hold the guard through the expiry decision, not just its timestamp read.
+            // Progress recorded after this protected check follows the timeout decision.
+            if Instant::now() >= deadline {
+                break;
+            }
         }
+        Poll::Ready(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Proxy socket inactivity timeout",
+        ))
+    }
+
+    /// Applies identical progress and inactivity accounting to scalar and vectored writes.
+    /// Zero, Pending, and original errors do not claim byte progress.
+    fn track_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.activity.record(self.upstream);
+        }
+        if result.is_pending() {
+            if let Poll::Ready(error) = self.poll_idle_error(cx) {
+                return Poll::Ready(Err(error));
+            }
+        }
+        result
     }
 }
 
@@ -318,15 +359,26 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedIo<T> {
     ) -> Poll<io::Result<usize>> {
         // Tokio poll_write returns bytes written, Pending, or an IO error; only bytes reset timers.
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
-            self.activity.record(self.upstream);
-        }
-        if result.is_pending() {
-            if let Poll::Ready(error) = self.poll_idle_error(cx) {
-                return Poll::Ready(Err(error));
-            }
-        }
-        result
+        self.track_write(cx, result)
+    }
+
+    /// Forwards Tokio's capability flag: true permits scatter/gather without flattening.
+    /// AsyncWrite::is_write_vectored returns a bool, not an IO result.
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    /// Delegates partial vectored writes without copying or changing byte-count semantics.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // Tokio 1.43 AsyncWrite takes borrowed slices and returns bytes written, Pending,
+        // or an IO error; no buffer is retained. Only successful nonzero bytes reset clocks.
+        // Reference: locally installed tokio-1.43.1/src/io/async_write.rs.
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.track_write(cx, result)
     }
     /// Delegates flushing without recording bytes or adding a separate flush deadline.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -396,6 +448,127 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test(start_paused = true)]
+    async fn opposite_leg_progress_rearms_an_already_ready_idle_timer() {
+        let activity = Activity::new();
+        let (reader, writer) = tokio::io::duplex(16);
+        let mut downstream = TrackedIo::new(reader, activity.clone(), None, false);
+        let mut upstream = TrackedIo::new(writer, activity.clone(), None, true);
+        let stale_deadline = activity.progress.lock().unwrap().last_io + INACTIVITY_TIMEOUT;
+        tokio::time::advance(INACTIVITY_TIMEOUT).await;
+        upstream.write_all(b"x").await.unwrap();
+
+        // Inject opposite-leg progress between the deadline snapshot and its timer poll.
+        let result = std::future::poll_fn(|cx| {
+            Poll::Ready(downstream.poll_idle_deadline(cx, stale_deadline))
+        })
+        .await;
+        assert!(result.is_pending());
+        let error = std::future::poll_fn(|cx| downstream.poll_idle_error(cx)).await;
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(Instant::now(), stale_deadline + INACTIVITY_TIMEOUT);
+    }
+
+    struct VectoredWriter {
+        supported: bool,
+        result: Poll<Result<usize, io::ErrorKind>>,
+        received: Vec<Vec<u8>>,
+    }
+
+    impl AsyncWrite for VectoredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            panic!("vectored writes must not be flattened into scalar writes")
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.supported
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.received = bufs.iter().map(|buf| buf.to_vec()).collect();
+            self.result.map(|result| result.map_err(io::Error::from))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vectored_writes_preserve_results_capability_and_progress() {
+        for supported in [true, false] {
+            for upstream in [true, false] {
+                for scripted in [
+                    Poll::Ready(Ok(2)),
+                    Poll::Ready(Ok(0)),
+                    Poll::Ready(Err(io::ErrorKind::PermissionDenied)),
+                    Poll::Pending,
+                ] {
+                    let activity = Activity::new();
+                    let before = activity.progress.lock().unwrap().last_io;
+                    let mut io = TrackedIo::new(
+                        VectoredWriter {
+                            supported,
+                            result: scripted,
+                            received: Vec::new(),
+                        },
+                        activity.clone(),
+                        None,
+                        upstream,
+                    );
+                    assert_eq!(io.is_write_vectored(), supported);
+                    tokio::time::advance(Duration::from_millis(1)).await;
+                    let bufs = [io::IoSlice::new(b"abc"), io::IoSlice::new(b"def")];
+                    let result = std::future::poll_fn(|cx| {
+                        Poll::Ready(Pin::new(&mut io).poll_write_vectored(cx, &bufs))
+                    })
+                    .await;
+                    assert_eq!(
+                        result.map(|value| value.map_err(|error| error.kind())),
+                        scripted
+                    );
+                    assert_eq!(io.inner.received, vec![b"abc".to_vec(), b"def".to_vec()]);
+                    {
+                        let progress = activity.progress.lock().unwrap();
+                        let wrote_bytes = matches!(scripted, Poll::Ready(Ok(n)) if n > 0);
+                        assert_eq!(
+                            progress.last_io,
+                            if wrote_bytes { Instant::now() } else { before }
+                        );
+                        assert_eq!(
+                            progress.last_write,
+                            if wrote_bytes && upstream {
+                                Instant::now()
+                            } else {
+                                before
+                            }
+                        );
+                    }
+                    if scripted.is_pending() {
+                        let error = std::future::poll_fn(|cx| {
+                            Pin::new(&mut io).poll_write_vectored(cx, &bufs)
+                        })
+                        .await
+                        .unwrap_err();
+                        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     /// Repeatedly polls the same admission future before its retry deadline, proving
     /// unrelated wakeups neither reserve capacity early nor restart the original delay.
     async fn retry_deadline_survives_repeated_select_wakeups() {
@@ -412,7 +585,9 @@ mod tests {
                 .is_err());
             assert_eq!(budget.available_permits(), 1);
         }
-        let (_stream, _, _lease) = pending.await.unwrap();
+        let Admission::Admitted(_stream, _, _lease) = pending.await.unwrap() else {
+            panic!("available capacity must admit the connection");
+        };
         assert!(Instant::now() >= retry_at);
         assert_eq!(budget.available_permits(), 0);
     }
@@ -429,27 +604,29 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Makes an idle listener reserve the sole permit, then checks another listener can
-    /// accept after reservation expiry and retain that permit until its socket drops.
-    async fn idle_listener_yields_last_permit_and_socket_owns_capacity() {
+    /// An idle overlapping listener must not reserve capacity needed by the active port.
+    /// Once admitted, the active socket retains capacity until actual destruction.
+    async fn idle_listener_does_not_reserve_and_socket_owns_capacity() {
         let budget = Arc::new(Semaphore::new(1));
         let idle = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let active = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut idle_accept = Box::pin(accept_with_budget(&idle, budget.clone(), Instant::now()));
-        // Poll once so the idle listener reserves the sole permit.
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut idle_accept)
                 .await
                 .is_err()
         );
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(budget.available_permits(), 1);
         let peer = TcpStream::connect(active.local_addr().unwrap())
             .await
             .unwrap();
         let accepted = accept_with_budget(&active, budget.clone(), Instant::now());
-        let (stream, _, lease) = tokio::select! {
+        let admitted = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(2), accepted) => result.unwrap().unwrap(),
             _ = &mut idle_accept => panic!("idle listener accepted without a client"),
+        };
+        let Admission::Admitted(stream, _, lease) = admitted else {
+            panic!("an idle listener must not force overload on the active port");
         };
         drop(idle_accept);
         let io = TrackedIo::new(stream, Activity::new(), Some(lease.clone()), false);
@@ -461,9 +638,8 @@ mod tests {
     }
 
     #[tokio::test]
-    /// Cancels an admission wait while another owner holds the only permit, then checks
-    /// releasing that owner restores full capacity without a leaked waiter reservation.
-    async fn pending_admission_cancels_without_consuming_capacity() {
+    /// Cancels an incoming-connection wait while capacity is held elsewhere.
+    async fn pending_accept_cancels_without_consuming_capacity() {
         let budget = Arc::new(Semaphore::new(1));
         let held = budget.clone().acquire_owned().await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -473,6 +649,55 @@ mod tests {
             .is_err());
         drop(held);
         assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn overload_is_rejected_without_waiting_and_admission_resumes() {
+        use tokio::io::AsyncReadExt;
+        let budget = Arc::new(Semaphore::new(1));
+        let held = budget.clone().acquire_owned().await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // More clients than Linux's audit-map capacity must not wait on admission and
+        // later be accepted with possibly evicted records. This is not a kernel-map test.
+        for _ in 0..201 {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let admission = tokio::time::timeout(
+                Duration::from_secs(1),
+                accept_with_budget(&listener, budget.clone(), Instant::now()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(admission, Admission::Rejected));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            assert_eq!(budget.available_permits(), 0);
+        }
+        drop(held);
+        let _peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let Admission::Admitted(stream, _, lease) =
+            accept_with_budget(&listener, budget.clone(), Instant::now())
+                .await
+                .unwrap()
+        else {
+            panic!("admission must resume after capacity is released");
+        };
+        assert_eq!(budget.available_permits(), 0);
+        drop(stream);
+        drop(lease);
+        assert_eq!(budget.available_permits(), 1);
+
+        budget.close();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(accept_with_budget(&listener, budget, Instant::now())
+            .await
+            .is_err());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     }
 
     #[tokio::test(start_paused = true)]

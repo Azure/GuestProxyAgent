@@ -120,7 +120,7 @@ async fn get_user(
     if let Ok(Some(user)) = proxy_server_shared_state.get_user(logon_id).await {
         Ok(user)
     } else {
-        let user = User::from_logon_id(logon_id)?;
+        let user = proxy_server_shared_state.lookup_user(logon_id).await?;
         if let Err(_e) = proxy_server_shared_state.add_user(user.clone()).await {
             #[cfg(test)]
             eprintln!("Failed to add user: {_e} to cache");

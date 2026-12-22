@@ -21,7 +21,7 @@
 //! tokio::spawn(proxy_server.start());
 //! ```
 
-use super::connection_limits::{self, Activity, Lease, TrackedIo};
+use super::connection_limits::{self, Activity, Admission, Lease, TrackedIo};
 use super::proxy_authorizer::AuthorizeResult;
 use super::proxy_connection::{ConnectionLogger, HttpConnectionContext, TcpConnectionContext};
 use crate::common::config;
@@ -71,6 +71,39 @@ const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 // Minimum interval between summaries of an ongoing accept-failure streak. Also used
 // as the elapsed-time threshold for diagnostic degradation on a later failed accept.
 const ACCEPT_REPORT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Rate-bounded overload telemetry, independent of OS accept failures and diagnostic health.
+#[derive(Default)]
+struct AdmissionRejections {
+    /// Delta since the previous summary, including rejections suppressed from logging.
+    unreported: u64,
+    /// Not reset by a successful admission, avoiding first-failure spam under flapping load.
+    next_report: Option<tokio::time::Instant>,
+}
+
+impl AdmissionRejections {
+    /// Counts a rejected socket and reports immediately or after the 30-second quiet window.
+    fn record(&mut self, port: u16) -> Option<String> {
+        self.unreported = self.unreported.saturating_add(1);
+        self.report(port, false)
+    }
+
+    /// Flushes a delta when due, or at retirement. No per-peer metadata is retained/logged.
+    /// A quiet tail remains buffered until another rejection or listener retirement.
+    fn report(&mut self, port: u16, retiring: bool) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        if self.unreported == 0
+            || (!retiring && self.next_report.is_some_and(|deadline| now < deadline))
+        {
+            return None;
+        }
+        let rejected = std::mem::take(&mut self.unreported);
+        self.next_report = Some(now + ACCEPT_REPORT_INTERVAL);
+        Some(format!(
+            "Proxy connection admission rejected: port={port}, rejected={rejected}, reason=capacity_exhausted, retiring={retiring}"
+        ))
+    }
+}
 
 // Per-listener retry and reporting state. Every accept error belongs to the same streak
 // until a successful accept resets it; classification changes the label, not retry policy.
@@ -377,9 +410,9 @@ impl ProxyServer {
         let mut provisioned = false;
         let mut connection_tasks = JoinSet::new();
         let mut accept_failures = AcceptFailures::new();
+        let mut admission_rejections = AdmissionRejections::default();
         // Keep this future alive across select iterations: rebuilding it on every task
-        // completion would discard its admission waiter or idle reservation. It owns
-        // any pre-accept permit and waits for retry_at before attempting admission.
+        // completion would restart its retry wait. It never waits for admission capacity.
         let mut next_accept = Box::pin(connection_limits::accept_with_budget(
             &listener,
             budget.clone(),
@@ -415,15 +448,24 @@ impl ProxyServer {
 
                 result = &mut next_accept => {
                     match result {
-                        Ok((stream, client_addr, lease)) =>{
+                        Ok(admission) =>{
                            // Clear only the accept-failure streak; forwarding/authorization
-                           // remain the connection task's responsibility. The returned lease
-                           // is transferred with the stream, not released at successful accept.
+                           // remain the connection task's responsibility. An overload rejection
+                           // also proves accept resumed, not that forwarding succeeded.
                            if let Some(message) = accept_failures.recover(self.port) {
                                event_logger::write_event(LoggerLevel::Info, message, "accept_recovered", "proxy_server", logger::AGENT_LOGGER_KEY);
                                self.set_accept_health(false).await;
                            }
-                           self.handle_new_tcp_connection(stream, client_addr, lease, &mut connection_tasks).await;
+                           match admission {
+                               Admission::Admitted(stream, client_addr, lease) => {
+                                   self.handle_new_tcp_connection(stream, client_addr, lease, &mut connection_tasks).await;
+                               }
+                               Admission::Rejected => {
+                                   if let Some(message) = admission_rejections.record(self.port) {
+                                       logger::write_warning(message);
+                                   }
+                               }
+                           }
                         },
                         Err(e) => {
                             let was_degraded = accept_failures.degraded;
@@ -446,10 +488,12 @@ impl ProxyServer {
             }
         }
 
-        // Cancel pending admission/accept first, releasing any reservation and the borrow
-        // of listener. Then close the listening socket before draining accepted connections.
+        // Cancel pending accept and its borrow before closing the listening socket.
         drop(next_accept);
         drop(listener);
+        if let Some(message) = admission_rejections.report(self.port, true) {
+            logger::write_warning(message);
+        }
         if let Err(e) = self
             .agent_status_shared_state
             .set_module_state(
@@ -579,27 +623,24 @@ impl ProxyServer {
                     #[cfg(windows)]
                     raw_socket_id,
                 );
-                let tcp_connection_context = tokio::select! {
-                    biased;
-                    // Before HTTP serving starts there is nothing to drain: cancellation
-                    // wins a simultaneous initialization result and drops its pending work.
-                    _ = cloned_proxy_server.listener_cancellation_token.cancelled() => return,
-                    result = tokio::time::timeout(connection_limits::CONNECT_TIMEOUT, initialization) => {
-                        // This Result is from timeout(), not from constructing the context:
-                        // Ok can contain a context holding an internal upstream error, which
-                        // follows normal request handling. Err is only the elapsed deadline.
-                        match result {
-                            Ok(context) => context,
-                            Err(_) => {
-                                tcp_connection_logger.write(LoggerLevel::Warn, "Proxy connection initialization timed out".to_string());
-                                // Dropping initialization/stream closes owned resources;
-                                // any spawned upstream driver retains its socket-held lease
-                                // until its cancellation actually destroys that socket.
-                                return;
-                            }
+                // Already accepted connections may initialize and serve their queued first
+                // request during retirement. Initialization remains bounded by 10 seconds;
+                // the outer JoinSet drain bounds the entire retired connection's lifetime.
+                let tcp_connection_context =
+                    match tokio::time::timeout(connection_limits::CONNECT_TIMEOUT, initialization)
+                        .await
+                    {
+                        // A context can contain an upstream error; normal request handling
+                        // remains responsible for it. Err here is only the elapsed deadline.
+                        Ok(context) => context,
+                        Err(_) => {
+                            tcp_connection_logger.write(
+                                LoggerLevel::Warn,
+                                "Proxy connection initialization timed out".to_string(),
+                            );
+                            return;
                         }
-                    }
-                };
+                    };
 
                 let cloned_tcp_connection_context = tcp_connection_context.clone();
                 let listener_cancellation_token =
@@ -636,8 +677,18 @@ impl ProxyServer {
 
                 // Preserve the established connection during graceful listener retirement,
                 // subject to inactivity and the JoinSet's outer drain deadline.
-                if let Err(e) = Self::serve_http_connection(stream, service, listener_cancellation_token, activity).await {
-                    tcp_connection_logger.write(LoggerLevel::Warn, format!("ProxyListener serve_connection error: {e}"));
+                if let Err(e) = Self::serve_http_connection(
+                    stream,
+                    service,
+                    listener_cancellation_token,
+                    activity,
+                )
+                .await
+                {
+                    tcp_connection_logger.write(
+                        LoggerLevel::Warn,
+                        format!("ProxyListener serve_connection error: {e:?}"),
+                    );
                 }
             }
         });
@@ -1660,6 +1711,64 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admission_summaries_bound_flapping_volume_and_flush_tail() {
+        let mut summaries = super::AdmissionRejections::default();
+        let first = summaries.record(3080).unwrap();
+        assert!(first.contains("port=3080, rejected=1,"));
+        for _ in 0..1000 {
+            assert!(summaries.record(3080).is_none());
+        }
+        tokio::time::advance(super::ACCEPT_REPORT_INTERVAL).await;
+        assert!(summaries.record(3080).unwrap().contains("rejected=1001,"));
+        assert!(summaries.record(3080).is_none());
+        let tail = summaries.report(3080, true).unwrap();
+        assert!(tail.contains("rejected=1,"));
+        assert!(tail.contains("retiring=true"));
+        assert!(summaries.report(3080, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn accepted_queued_request_initializes_after_retirement_signal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, address) = listener.accept().await.unwrap();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nMetadata: true\r\nConnection: close\r\n\r\n",
+            crate::provision::provision_query::PROVISION_URL_PATH,
+        );
+        peer.write_all(request.as_bytes()).await.unwrap();
+        stream.readable().await.unwrap();
+        let state = shared_state::SharedState::start_all();
+        let (server, _) =
+            super::ProxyServer::new_managed(port, &state, CancellationToken::new(), None);
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let lease = Arc::new(budget.clone().acquire_owned().await.unwrap());
+        let mut tasks = JoinSet::new();
+        // Deterministically retire before the newly accepted task first polls initialization.
+        server.listener_cancellation_token.cancel();
+        server
+            .handle_new_tcp_connection(stream, address, lease, &mut tasks)
+            .await;
+        drop(listener);
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let ((), read) = tokio::join!(
+                super::ProxyServer::drain_connections(&mut tasks, super::CONNECTION_DRAIN_TIMEOUT),
+                peer.read_to_end(&mut response),
+            );
+            read.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+        assert_eq!(budget.available_permits(), 1);
     }
 
     #[tokio::test(start_paused = true)]
