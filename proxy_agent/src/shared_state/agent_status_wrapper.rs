@@ -23,6 +23,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 const MAX_STATUS_MESSAGE_LENGTH: usize = 1024;
 
 enum AgentStatusAction {
+    SetAcceptHealth {
+        port: u16,
+        degraded: bool,
+        response: oneshot::Sender<()>,
+    },
     SetStatusMessage {
         message: String,
         module: AgentStatusModule,
@@ -106,6 +111,7 @@ impl AgentStatusModule {
 struct ModuleStatus {
     state: ModuleState,
     message: String,
+    accept_degraded: Option<bool>,
 }
 
 impl Default for ModuleStatus {
@@ -113,6 +119,7 @@ impl Default for ModuleStatus {
         Self {
             state: ModuleState::UNKNOWN,
             message: super::UNKNOWN_STATUS_MESSAGE.to_string(),
+            accept_degraded: None,
         }
     }
 }
@@ -175,6 +182,24 @@ impl AgentStatusSharedState {
 
             while let Some(action) = rx.recv().await {
                 match action {
+                    AgentStatusAction::SetAcceptHealth {
+                        port,
+                        degraded,
+                        response,
+                    } => {
+                        if let Some(status) =
+                            module_statuses.get_mut(&AgentStatusModule::ProxyListener(port))
+                        {
+                            if status.state == ModuleState::RUNNING {
+                                status.accept_degraded = Some(degraded);
+                            }
+                        }
+                        if response.send(()).is_err() {
+                            logger::write_warning(
+                                "Failed to send accept health response".to_string(),
+                            );
+                        }
+                    }
                     AgentStatusAction::SetStatusMessage {
                         message,
                         module,
@@ -221,7 +246,11 @@ impl AgentStatusSharedState {
                     } => {
                         let key = module.clone().resolve(desired_local_port);
                         if key.should_retain_status(&state, desired_local_port) {
-                            module_statuses.entry(key).or_default().state = state.clone();
+                            let status = module_statuses.entry(key).or_default();
+                            if state != ModuleState::RUNNING {
+                                status.accept_degraded = None;
+                            }
+                            status.state = state.clone();
                         } else {
                             module_statuses.remove(&key);
                         }
@@ -496,7 +525,11 @@ impl AgentStatusSharedState {
 
     /// Returns a bounded status copy; changed-message diagnostics are emitted by the setter.
     pub async fn get_module_status(&self, module: AgentStatusModule) -> ProxyAgentDetailStatus {
-        let ModuleStatus { state, mut message } = match self.get_status(module.clone()).await {
+        let ModuleStatus {
+            state,
+            mut message,
+            accept_degraded,
+        } = match self.get_status(module.clone()).await {
             Ok(status) => status,
             Err(e) => {
                 logger::write_warning(format!("Error getting module '{module:?}' status: {e}"));
@@ -511,8 +544,28 @@ impl AgentStatusSharedState {
         ProxyAgentDetailStatus {
             status: state,
             message,
-            states: None,
+            states: accept_degraded.map(|degraded| {
+                HashMap::from([(
+                    "acceptHealth".to_string(),
+                    if degraded { "degraded" } else { "healthy" }.to_string(),
+                )])
+            }),
         }
+    }
+
+    pub async fn set_accept_health(&self, port: u16, degraded: bool) -> Result<()> {
+        let (response, receiver) = oneshot::channel();
+        self.0
+            .send(AgentStatusAction::SetAcceptHealth {
+                port,
+                degraded,
+                response,
+            })
+            .await
+            .map_err(|e| Error::SendError("SetAcceptHealth".to_string(), e.to_string()))?;
+        receiver
+            .await
+            .map_err(|e| Error::RecvError("SetAcceptHealth".to_string(), e))
     }
 
     pub async fn get_connection_count(&self) -> Result<u128> {
@@ -674,6 +727,62 @@ mod tests {
     use super::*;
     use crate::shared_state;
     use proxy_agent_shared::proxy_agent_aggregate_status::ModuleState;
+
+    #[tokio::test]
+    async fn accept_health_is_diagnostic_and_isolated_per_listener() {
+        let status = AgentStatusSharedState::start_new();
+        status.set_desired_local_port(80).await.unwrap();
+        set_listener(&status, 80, ModuleState::RUNNING, "ready").await;
+        set_listener(&status, 81, ModuleState::RUNNING, "ready").await;
+        let before = status.1.borrow().clone();
+        status.set_accept_health(80, true).await.unwrap();
+        let detail = status
+            .get_module_status(AgentStatusModule::ProxyServer)
+            .await;
+        assert_eq!(detail.status, ModuleState::RUNNING);
+        assert_eq!(detail.states.unwrap()["acceptHealth"], "degraded");
+        assert_eq!(*status.1.borrow(), before);
+        assert!(status
+            .get_module_status(AgentStatusModule::ProxyListener(81))
+            .await
+            .states
+            .is_none());
+        status
+            .set_module_state(ModuleState::STOPPED, AgentStatusModule::ProxyListener(81))
+            .await
+            .unwrap();
+        status.set_accept_health(81, true).await.unwrap();
+        assert!(status
+            .get_module_status(AgentStatusModule::ProxyListener(81))
+            .await
+            .states
+            .is_none());
+        status.set_accept_health(80, false).await.unwrap();
+        assert_eq!(
+            status
+                .get_module_status(AgentStatusModule::ProxyServer)
+                .await
+                .states
+                .unwrap()["acceptHealth"],
+            "healthy"
+        );
+        for state in [
+            ModuleState::STOPPED,
+            ModuleState::STARTING,
+            ModuleState::STOPPED,
+        ] {
+            status
+                .set_module_state(state, AgentStatusModule::ProxyListener(80))
+                .await
+                .unwrap();
+            status.set_accept_health(80, true).await.unwrap();
+            assert!(status
+                .get_module_status(AgentStatusModule::ProxyServer)
+                .await
+                .states
+                .is_none());
+        }
+    }
 
     async fn status_count(status: &AgentStatusSharedState) -> usize {
         let (response_tx, response_rx) = oneshot::channel();
